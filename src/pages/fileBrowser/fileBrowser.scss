@@ -106,9 +106,25 @@
     background-color: rgba($color: #000000, $alpha: 0.1);
   }
 
+  #list-cnt {
+    height: calc(100% - 30px);
+    &.has-info {
+      height: calc(100% - 60px);
+    }
+  }
+
   #list {
-    height: calc(100% - 60px);
+    height: 100%;
     overflow-y: auto;
+
+    > #spinner {
+      pointer-events: none;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
 
     .tile {
       > .input-checkbox.disabled {
