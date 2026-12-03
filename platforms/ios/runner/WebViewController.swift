@@ -15,6 +15,7 @@ final class WebViewController: UIViewController {
     var isFullscreenLayout: Bool { fullscreenLayout.first?.isActive == true }
     private var scrollObservation: NSKeyValueObservation?
     private var contextMenu: WebContextMenu?
+    private var touchEnd: WebTouchEnd?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -38,6 +39,7 @@ final class WebViewController: UIViewController {
         config.allowsInlineMediaPlayback = true
         webView = AppWebView(frame: .zero, configuration: config)
         contextMenu = WebContextMenu(webView: webView)
+        touchEnd = WebTouchEnd(webView: webView)
         webView.navigationDelegate = self
         #if DEBUG
         webView.isInspectable = true
@@ -54,7 +56,10 @@ final class WebViewController: UIViewController {
         content.translatesAutoresizingMaskIntoConstraints = false
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         contentTop = content.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor)
-        contentBottom = content.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
+        // iPad apps on Mac report a keyboard guide inset with no on-screen keyboard.
+        let bottomAnchor = ProcessInfo.processInfo.isiOSAppOnMac
+            ? view.safeAreaLayoutGuide.bottomAnchor : view.keyboardLayoutGuide.topAnchor
+        contentBottom = content.bottomAnchor.constraint(equalTo: bottomAnchor)
         normalLayout = [
             contentTop,
             content.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
@@ -118,6 +123,7 @@ final class WebViewController: UIViewController {
     }
 
     private func observeKeyboard() {
+        guard !ProcessInfo.processInfo.isiOSAppOnMac else { return }
         NotificationCenter.default.addObserver(
             self, selector: #selector(keyboardWillShow),
             name: UIResponder.keyboardWillChangeFrameNotification, object: nil
