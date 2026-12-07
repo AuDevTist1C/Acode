@@ -1,0 +1,30 @@
+name: Pull from upstream and build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  merge-upstream-main:
+    uses: ./.github/workflows/1.yml
+    secrets: inherit
+    permissions:
+      contents: write
+
+  merge-feature-branch:
+    needs: merge-upstream-main
+    uses: ./.github/workflows/2.yml
+    secrets: inherit
+    permissions:
+      contents: write
+
+  build-apk:
+    needs: merge-feature-branch
+    uses: ./.github/workflows/nightly-build.yml
+    with:
+      ref: refactor/file-browser-2
+    secrets:
+      KEYSTORE_CONTENT: ${{ secrets.KEYSTORE_CONTENT }}
+      BUILD_JSON_CONTENT: ${{ secrets.BUILD_JSON_CONTENT }}
+    permissions:
+      contents: read
+      pull-requests: read
