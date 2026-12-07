@@ -26,7 +26,7 @@ on:
     secrets:
       KEYSTORE_CONTENT:
       BUILD_JSON_CONTENT:
-        required: true
+        # required: true
     outputs:
       job_result:
         description: Build job result
@@ -174,7 +174,6 @@ jobs:
 
       - name: Build normal APK
         run: |
-          bun dev/storage_manager.mjs y
           bun run build -- dev apk
           mv platforms/android/app/build/outputs/apk/debug/app-debug.apk ${{ env.NORMAL_APK_PATH }}
 

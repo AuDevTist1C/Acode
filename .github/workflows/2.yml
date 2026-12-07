@@ -1,0 +1,36 @@
+name: Merge branch 'main' into 'refactor/file-browser-2'
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: refactor/file-browser-2
+
+      - name: Author config
+        run: |
+          git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          git config user.name "${{ github.actor }}"
+
+      - name: Merge origin/main if needed
+        run: |
+          if git merge-base --is-ancestor origin/main HEAD; then
+            echo "Already up to date."
+            exit 0
+          fi
+
+          git reset --hard ff598b5ea53fe5212b097b062175cdd67db2be76
+          git merge origin/main --no-edit
+          git push -f
