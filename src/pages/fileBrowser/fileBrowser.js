@@ -1779,6 +1779,7 @@ function FileBrowserInclude(mode, info, doesOpenLast = true) {
 				});
 
 				project = await select(strings["new project"], options);
+				if (!project) return;
 				loader.create(project, strings.loading + "...");
 				projectFiles = await projects.get(project).files();
 				loader.destroy();
