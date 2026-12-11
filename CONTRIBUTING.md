@@ -355,7 +355,8 @@ their file URIs; parsing them as URL text loses literal filename characters.
 
 - `platforms/android/app/src/main/java`: Acode runtime and shared native services.
 - `platforms/android/app/src/free`: advertising implementation and metadata.
-- `platforms/android/app/src/store`: billing and proot assets, excluded by `fdroid`.
+- `platforms/android/app/src/store`: billing, the AXS binary and sandbox rootfs assets, excluded by `fdroid`.
+- `platforms/android/proot`: PRoot and its loaders, compiled from the in-tree C sources with the NDK for every flavor.
 - `src/native`: typed native APIs imported by `src/native/index.ts`; `bridge(service)` binds promise-based actions to the shared transport.
 - `src/platforms/android` and `src/platforms/ios`: platform transports using the shared callback and binary protocol.
 - `platforms/ios`: iOS app, with the template's runtime in `runner` and native services in `runner/lib`. Simulator tests and native dependencies remain alongside the app. See the [port checklist](docs/ios-port.md) for remaining work.
@@ -384,7 +385,7 @@ Gradle only compiles native source and packages the compiled web assets; no Java
 Paid builds exclude the AdMob native sources, Google ads/consent SDKs, manifest entries,
 and JavaScript bridge. The editor uses small inactive ads APIs in paid builds, so
 AdMob initialization, consent and rewarded-ad implementation are not bundled either.
-Shared billing and proot remain available unless `fdroid` is requested.
+Shared billing remains available unless `fdroid` is requested; PRoot is compiled from source for every flavor.
 
 ```bash
 npm run build -- dev apk
@@ -401,7 +402,7 @@ Release signing still reads the ignored `build.json` and keystore. Rspack compil
 
 The familiar APK/AAB paths remain available under `platforms/android/app/build/outputs/apk/{debug,release}` and `outputs/bundle/release`.
 
-`node dev/storage_manager.mjs y` or `n` toggles all-files access in the tracked Android manifest for the next build. Build scripts read package identity without rewriting it or reinstalling plugins.
+All-files access is declared permanently in the F-Droid flavor manifest. The `dev/storage_manager.mjs` script is a no-op kept for compatibility. Build scripts read package identity without rewriting it or reinstalling plugins.
 
 ## 📝 Contribution Guidelines
 
@@ -413,14 +414,27 @@ The familiar APK/AAB paths remain available under `platforms/android/app/build/o
    ```bash
    npm run check
    ```
-4. **Test** on a device or emulator if possible
+4. **Test a real build of the app** on Android or iOS (device, emulator or simulator). See [Testing in the App](#testing-in-the-app).
 
 ### Pull Request Checklist
 
 - [ ] Clear description of changes
 - [ ] Reference to related issue (if applicable)
-- [ ] Screenshots/GIFs for UI changes
+- [ ] Tested in a real build on Android or iOS, with the platform and device named
+- [ ] Screenshots/GIFs from the running app for UI changes
 - [ ] Passing CI checks
+
+### Testing in the App
+
+Every PR that changes app behavior must be tested in a real build of Acode before it is submitted:
+
+- Build and run the app on Android (device or emulator) or iOS (device or simulator) using the steps above, and try your change there.
+- In the PR description, say which platform and device you tested on and what you did.
+- Unit tests, `npm run check`, or rendering components in a browser page, canvas or mocked harness at a fixed viewport size are not a substitute: they don't run the real WebView, native APIs, keyboard or layout.
+- For UI changes, attach screenshots or a recording from the running app.
+- PRs that say they were not tested in the app will not be reviewed until they are.
+
+Changes that only touch documentation or tests don't need this.
 
 ### Code Style
 

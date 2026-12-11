@@ -40,7 +40,6 @@ android {
         }
         create("fdroid") {
             dimension = "channel"
-            targetSdk = 28
             buildConfigField("boolean", "FDROID", "true")
         }
     }
@@ -61,7 +60,7 @@ android {
                     storePassword = config["storePassword"] as? String
                     keyAlias = config["alias"] as? String
                     keyPassword = config["password"] as? String
-                    (config["keystoreType"] as? String)?.let { storeType = it }
+                    (config["keystoreType"] as? String)?.takeIf { it.isNotBlank() }?.let { storeType = it }
                 }
             }
         }
@@ -124,6 +123,7 @@ dependencies {
     implementation(libs.maverick.synergy.client)
     implementation(libs.nanohttpd)
     implementation(libs.okhttp)
+    implementation(project(":proot"))
 
     //check product flavours
     "freeImplementation"(libs.play.services.ads)

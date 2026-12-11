@@ -716,9 +716,9 @@ const commands = {
 	"toggle-editmenu"() {
 		tag.get("[action=toggle-edit-menu")?.click();
 	},
-	async "insert-color"() {
-		const { editor } = editorManager;
-		const range = getColorRange();
+	async "insert-color"(view) {
+		const editor = view || editorManager.editor;
+		const range = getColorRange(editor.state);
 		let defaultColor = "";
 
 		if (range) {
@@ -813,11 +813,11 @@ const commands = {
 		}
 	},
 	async format(selectIfNull) {
-		const { editor } = editorManager;
+		const { editor, activeFile } = editorManager;
 		const pos = editor.getCursorPosition();
 
 		const didFormat = await acode.format(selectIfNull);
-		if (didFormat) {
+		if (didFormat && editorManager.activeFile === activeFile) {
 			// Restore cursor position after formatting (pos.row is now 1-based)
 			editor.gotoLine(pos.row, pos.column);
 		}

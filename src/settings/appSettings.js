@@ -20,6 +20,11 @@ import helpers from "utils/helpers";
 import { isPlayStoreInstall } from "utils/installSource";
 import Url from "utils/Url";
 
+const CURSOR_CONTROLLER_SETTINGS = [
+	"cursorController",
+	"cursorControllerHaptics",
+];
+
 export default function otherSettings() {
 	const values = appSettings.value;
 	const title = strings["app settings"].capitalize();
@@ -204,6 +209,20 @@ export default function otherSettings() {
 			category: categories.quickTools,
 		},
 		{
+			key: "cursorController",
+			text: strings["cursor controller"],
+			checkbox: values.cursorController,
+			info: strings["settings-info-app-cursor-controller"],
+			category: categories.quickTools,
+		},
+		{
+			key: "cursorControllerHaptics",
+			text: strings["cursor controller haptics"],
+			checkbox: values.cursorControllerHaptics,
+			info: strings["settings-info-app-cursor-controller-haptics"],
+			category: categories.quickTools,
+		},
+		{
 			key: "quickToolsSettings",
 			text: strings["shortcut buttons"],
 			info: strings["settings-info-app-quick-tools-settings"],
@@ -380,7 +399,13 @@ export default function otherSettings() {
 		},
 	];
 
-	return settingsPage(
+	for (const item of items) {
+		if (CURSOR_CONTROLLER_SETTINGS.includes(item.key)) {
+			item.disabled = !isCursorControllerSettingEnabled(item.key);
+		}
+	}
+
+	const page = settingsPage(
 		title,
 		items.filter((item) => platform.appExit || item.key !== "confirmOnExit"),
 		callback,
@@ -393,6 +418,20 @@ export default function otherSettings() {
 			valueInTail: true,
 		},
 	);
+
+	return page;
+
+	function isCursorControllerSettingEnabled(key) {
+		const { quickTools, cursorController } = appSettings.value;
+		if (!Number(quickTools)) return false;
+		return key !== "cursorControllerHaptics" || !!cursorController;
+	}
+
+	function updateCursorControllerSettings() {
+		for (const key of CURSOR_CONTROLLER_SETTINGS) {
+			page.setItemDisabled(key, !isCursorControllerSettingEnabled(key));
+		}
+	}
 
 	async function callback(key, value) {
 		switch (key) {
@@ -493,6 +532,7 @@ export default function otherSettings() {
 					helpers.error(error);
 					loader.destroy();
 				}
+				break;
 			}
 
 			case "rememberFiles":
@@ -559,5 +599,9 @@ export default function otherSettings() {
 		await appSettings.update({
 			[key]: value,
 		});
+		// The cursor knob sits on the Quick Tools rows, so it has nothing to show without them.
+		if (key === "quickTools" || key === "cursorController") {
+			updateCursorControllerSettings();
+		}
 	}
 }

@@ -10,11 +10,20 @@ final class WebViewController: UIViewController {
     private(set) var fullscreen: WebFullscreen!
     private var contentTop: NSLayoutConstraint!
     private var contentBottom: NSLayoutConstraint!
+    private var contentAboveKeyboard: NSLayoutConstraint!
+    private(set) var bannerInsets = UIEdgeInsets.zero
+    let keyboardAvoidingGuide = UILayoutGuide()
+    var systemTopInset: CGFloat {
+        let safeTop = view.safeAreaInsets.top
+        let statusBar = view.window?.windowScene?.statusBarManager?.statusBarFrame.height ?? 0
+        return prefersStatusBarHidden || statusBar == 0 ? safeTop : min(safeTop, statusBar)
+    }
     private var normalLayout: [NSLayoutConstraint] = []
     private var fullscreenLayout: [NSLayoutConstraint] = []
     var isFullscreenLayout: Bool { fullscreenLayout.first?.isActive == true }
     private var scrollObservation: NSKeyValueObservation?
     private var contextMenu: WebContextMenu?
+    private var touchEnd: WebTouchEnd?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -38,6 +47,7 @@ final class WebViewController: UIViewController {
         config.allowsInlineMediaPlayback = true
         webView = AppWebView(frame: .zero, configuration: config)
         contextMenu = WebContextMenu(webView: webView)
+        touchEnd = WebTouchEnd(webView: webView)
         webView.navigationDelegate = self
         #if DEBUG
         webView.isInspectable = true
@@ -53,12 +63,26 @@ final class WebViewController: UIViewController {
         content.addSubview(webView)
         content.translatesAutoresizingMaskIntoConstraints = false
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        contentTop = content.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor)
-        contentBottom = content.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
+        view.keyboardLayoutGuide.usesBottomSafeArea = false
+        view.addLayoutGuide(keyboardAvoidingGuide)
+        // iPad apps on Mac report a keyboard guide inset with no on-screen keyboard.
+        let keyboardTop = ProcessInfo.processInfo.isiOSAppOnMac
+            ? view.safeAreaLayoutGuide.bottomAnchor : view.keyboardLayoutGuide.topAnchor
+        NSLayoutConstraint.activate([
+            keyboardAvoidingGuide.topAnchor.constraint(equalTo: view.topAnchor),
+            keyboardAvoidingGuide.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            keyboardAvoidingGuide.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            keyboardAvoidingGuide.bottomAnchor.constraint(equalTo: keyboardTop),
+        ])
+        contentTop = content.topAnchor.constraint(equalTo: view.topAnchor)
+        contentAboveKeyboard = content.bottomAnchor.constraint(lessThanOrEqualTo: keyboardAvoidingGuide.bottomAnchor)
+        contentBottom = content.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        contentBottom.priority = .defaultHigh
         normalLayout = [
             contentTop,
-            content.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            content.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            contentAboveKeyboard,
             contentBottom,
         ]
         fullscreenLayout = [
@@ -85,16 +109,29 @@ final class WebViewController: UIViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(appCameToForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
     }
 
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        updateContentInsets()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         bridge.adsService?.banners.layout()
     }
 
     func setContentInsets(top: CGFloat, bottom: CGFloat) {
-        guard contentTop.constant != top || contentBottom.constant != -bottom else { return }
-        contentTop.constant = top
-        contentBottom.constant = -bottom
+        guard bannerInsets.top != top || bannerInsets.bottom != bottom else { return }
+        bannerInsets.top = top
+        bannerInsets.bottom = bottom
+        updateContentInsets()
         view.layoutIfNeeded()
+    }
+
+    private func updateContentInsets() {
+        contentTop.constant = systemTopInset + bannerInsets.top
+        contentAboveKeyboard.constant = -bannerInsets.bottom
+        // The home indicator overlays content, but not bottom banners, which stay tappable above it.
+        contentBottom.constant = bannerInsets.bottom > 0 ? -(bannerInsets.bottom + view.safeAreaInsets.bottom) : 0
     }
 
     func setFullscreenLayout(_ active: Bool) {
@@ -118,6 +155,7 @@ final class WebViewController: UIViewController {
     }
 
     private func observeKeyboard() {
+        guard !ProcessInfo.processInfo.isiOSAppOnMac else { return }
         NotificationCenter.default.addObserver(
             self, selector: #selector(keyboardWillShow),
             name: UIResponder.keyboardWillChangeFrameNotification, object: nil
@@ -130,9 +168,12 @@ final class WebViewController: UIViewController {
 
     @objc private func keyboardWillShow(_ notification: Notification) {
         guard let info = notification.userInfo,
-              let frame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-        let localFrame = view.convert(frame, from: nil)
-        keyboardHeight = max(0, view.bounds.intersection(localFrame).height - view.safeAreaInsets.bottom)
+              let frame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              let screen = view.window?.screen else { return }
+        let localFrame = view.convert(frame, from: screen.coordinateSpace)
+        // Content only stops above the home indicator when a bottom banner is shown.
+        let homeIndicator = bannerInsets.bottom > 0 ? view.safeAreaInsets.bottom : 0
+        keyboardHeight = max(0, view.bounds.intersection(localFrame).height - homeIndicator)
         isKeyboardVisible = keyboardHeight > 0
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('keyboardshow', { detail: { height: \(keyboardHeight) } }))", completionHandler: nil)
     }
@@ -149,7 +190,9 @@ final class WebViewController: UIViewController {
         themeType == "light" ? .darkContent : .lightContent
     }
 
-    var statusBarHidden = false
+    var statusBarHidden = false {
+        didSet { updateStatusBar() }
+    }
     override var prefersStatusBarHidden: Bool { statusBarHidden || isFullscreenLayout }
     override var prefersHomeIndicatorAutoHidden: Bool { isFullscreenLayout }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { isFullscreenLayout ? .all : [] }
@@ -167,12 +210,18 @@ final class WebViewController: UIViewController {
     func setThemeType(_ type: String) {
         themeType = type
         fullscreen?.updateControls()
+        updateStatusBar()
+    }
+
+    /// The status bar frame only settles after the appearance update, so the top inset is laid out again once it has.
+    private func updateStatusBar() {
         setNeedsStatusBarAppearanceUpdate()
         var vc: UIViewController? = parent
         while let current = vc {
             current.setNeedsStatusBarAppearanceUpdate()
             vc = current.parent
         }
+        DispatchQueue.main.async { [weak self] in self?.viewIfLoaded?.setNeedsLayout() }
     }
 
     func setSystemBarColor(_ color: UIColor) {
