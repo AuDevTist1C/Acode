@@ -177,7 +177,7 @@ export default {
 	 * @returns {PromiseLike<void>}
 	 */
 	error(err, ...args) {
-		if (err.code === 0) {
+		if (err?.code === 0) {
 			toast(err);
 			return;
 		}
@@ -223,6 +223,13 @@ export default {
 		} catch (e) {
 			return null;
 		}
+	},
+	/**
+	 * Mode the user chose for files with this file's extension
+	 * @param {string} filename
+	 */
+	getAssociatedMode(filename) {
+		return this.parseJSON(localStorage.modeassoc)?.[path.extname(filename)];
 	},
 	/**
 	 * Checks whether given type is directory or not

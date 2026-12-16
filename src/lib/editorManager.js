@@ -1,4 +1,5 @@
 import sidebarApps from "sidebarApps";
+import { clickExtendsSelection } from "@acode.app/canvas-view";
 import { indentUnit, language as languageFacet } from "@codemirror/language";
 import { search } from "@codemirror/search";
 import {
@@ -113,6 +114,7 @@ import quickTools from "components/quickTools";
 import ScrollBar from "components/scrollbar";
 import SideButton, { sideButtonContainer } from "components/sideButton";
 import keyboardHandler, { keydownState } from "handlers/keyboard";
+import scrollTabListOnWheel from "handlers/tabListWheel";
 import { animate } from "motion";
 import config from "./config";
 import EditorFile, { AUTO_SAVE } from "./editorFile";
@@ -199,6 +201,23 @@ async function EditorManager($header, $body) {
 		docSyncTimers.delete(file);
 	}
 
+	function scheduleAutosave(file) {
+		const { autosave } = appSettings.value;
+		if (!file?.uri || !file.isUnsaved || !autosave) return;
+		const timers = getDocSyncTimers(file);
+		if (timers.autosaveTimeout) clearTimeout(timers.autosaveTimeout);
+		timers.autosaveTimeout = setTimeout(() => {
+			timers.autosaveTimeout = null;
+			file.save(AUTO_SAVE)?.catch?.((error) => {
+				warnRecoverable(
+					`Failed to autosave ${file.filename || file.uri}`,
+					error,
+					`autosave-${file.id}`,
+				);
+			});
+		}, autosave);
+	}
+
 	function isCoarsePointerDevice() {
 		if (typeof window !== "undefined") {
 			try {
@@ -256,6 +275,7 @@ async function EditorManager($header, $body) {
 	const $globalOpenFileList = (
 		<ul className="open-file-list editor-global-open-file-list"></ul>
 	);
+	$globalOpenFileList.addEventListener("wheel", scrollTabListOnWheel);
 	const globalOpenFileListNative = {
 		append: $globalOpenFileList.append.bind($globalOpenFileList),
 		appendChild: $globalOpenFileList.appendChild.bind($globalOpenFileList),
@@ -390,6 +410,7 @@ async function EditorManager($header, $body) {
 		pane.tabList.__editorPane = pane;
 		pane.content.__editorPane = pane;
 		pane.editorContainer.__editorPane = pane;
+		pane.tabList.addEventListener("wheel", scrollTabListOnWheel);
 		pane.content.append(pane.editorContainer);
 		pane.element.append(pane.tabList, pane.content);
 		function handlePanePointerDown() {
@@ -879,33 +900,38 @@ async function EditorManager($header, $body) {
 		});
 	}
 
-	const shiftClickSelectionExtension = EditorView.domEventHandlers({
-		mousedown(event, view) {
-			if (!event.shiftKey || isShiftClickSelectionEnabled()) return false;
-			if ((event.button ?? 0) !== 0) return false;
+	const shiftClickSelectionExtension = [
+		clickExtendsSelection.of(isShiftSelectionActive),
+		EditorView.domEventHandlers({
+			mousedown(event, view) {
+				if (!event.shiftKey || isShiftClickSelectionEnabled()) return false;
+				if ((event.button ?? 0) !== 0) return false;
 
-			const pos = view.posAtCoords(
-				{ x: event.clientX, y: event.clientY },
-				false,
-			);
-			if (pos == null) return false;
+				const pos = view.posAtCoords(
+					{ x: event.clientX, y: event.clientY },
+					false,
+				);
+				if (pos == null) return false;
 
-			view.dispatch({
-				selection: EditorSelection.cursor(pos),
-				userEvent: "select.pointer",
-			});
-			focusEditorIfEditable(view);
-			event.preventDefault();
-			return true;
-		},
-		click(event) {
-			if (!touchSelectionController?.consumePendingShiftSelectionClick(event)) {
-				return false;
-			}
-			event.preventDefault();
-			return true;
-		},
-	});
+				view.dispatch({
+					selection: EditorSelection.cursor(pos),
+					userEvent: "select.pointer",
+				});
+				focusEditorIfEditable(view);
+				event.preventDefault();
+				return true;
+			},
+			click(event) {
+				if (
+					!touchSelectionController?.consumePendingShiftSelectionClick(event)
+				) {
+					return false;
+				}
+				event.preventDefault();
+				return true;
+			},
+		}),
+	];
 	const multiCursorSelectionExtension = EditorView.clickAddsSelectionRange.of(
 		isMultiCursorSelectionActive,
 	);
@@ -2932,6 +2958,21 @@ async function EditorManager($header, $body) {
 		);
 	}
 
+	/**
+	 * The language extension a file last had, for its mode. While a new one
+	 * loads (after the mode was set again, or settings in the language
+	 * signature changed), a recreated state keeps it instead of none, so the
+	 * text isn't drawn without colors until the new one arrives.
+	 */
+	function rememberLanguage(file, ext) {
+		file.__cmLastLanguage = { mode: file.currentMode, ext: ext || [] };
+	}
+
+	function lastLanguage(file) {
+		const last = file.__cmLastLanguage;
+		return last && last.mode === file.currentMode ? last.ext : [];
+	}
+
 	function markLanguageReady(file, languageSignature, ready) {
 		file.__cmLanguageSignature = languageSignature;
 		file.__cmLanguageReady = ready;
@@ -2951,6 +2992,7 @@ async function EditorManager($header, $body) {
 			file.session = targetEditor.state;
 			file.__cmCachedLanguageExtension = ext || [];
 			file.__cmCachedLanguageSignature = languageSignature;
+			rememberLanguage(file, ext);
 			markLanguageReady(file, languageSignature, true);
 		} catch (error) {
 			warnRecoverable("Failed to apply language extensions.", error, warnKey);
@@ -2973,8 +3015,15 @@ async function EditorManager($header, $body) {
 		}
 
 		let result;
+		// A load the file started early (EditorFile.preloadLanguage): its
+		// result if it's in, otherwise its promise, rather than another load.
+		const preloaded = file.__cmPreloadedLanguage;
+		file.__cmPreloadedLanguage = null;
 		try {
-			result = langExtFn();
+			result =
+				preloaded?.loader === langExtFn && preloaded.mode === file.currentMode
+					? (preloaded.ext ?? preloaded.promise)
+					: langExtFn();
 		} catch (_) {
 			markLanguageReady(file, languageSignature, true);
 			return [];
@@ -2990,6 +3039,7 @@ async function EditorManager($header, $body) {
 					}
 					file.__cmCachedLanguageExtension = ext || [];
 					file.__cmCachedLanguageSignature = languageSignature;
+					rememberLanguage(file, ext);
 					const pane = getFileLspPane(file);
 					if (!pane?.editor || pane.activeFile?.id !== fileId) {
 						return;
@@ -3006,12 +3056,13 @@ async function EditorManager($header, $body) {
 				.catch(() => {
 					markLanguageReady(file, languageSignature, true);
 				});
-			return [];
+			return lastLanguage(file);
 		}
 
 		markLanguageReady(file, languageSignature, true);
 		file.__cmCachedLanguageExtension = result || [];
 		file.__cmCachedLanguageSignature = languageSignature;
+		rememberLanguage(file, result);
 		return result || [];
 	}
 
@@ -3400,6 +3451,7 @@ async function EditorManager($header, $body) {
 		isCodeMirror: true,
 		addFile,
 		readOnlyCompartment,
+		scheduleAutosave,
 		getFile,
 		getFilePane,
 		getPaneFiles,
@@ -3948,19 +4000,7 @@ async function EditorManager($header, $body) {
 				manager.emit("update", "file-changed");
 				toggleProblemButton();
 
-				const { autosave } = appSettings.value;
-				if (file.uri && file.isUnsaved && autosave) {
-					timers.autosaveTimeout = setTimeout(() => {
-						timers.autosaveTimeout = null;
-						file.save(AUTO_SAVE)?.catch?.((error) => {
-							warnRecoverable(
-								`Failed to autosave ${file.filename || file.uri}`,
-								error,
-								`autosave-${file.id}`,
-							);
-						});
-					}, autosave);
-				}
+				scheduleAutosave(file);
 
 				file.markChanged = true;
 			}, TIMEOUT_VALUE);

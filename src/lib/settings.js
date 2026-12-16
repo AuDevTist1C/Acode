@@ -152,6 +152,8 @@ class Settings {
 			openFileListPos: this.OPEN_FILE_LIST_POS_HEADER,
 			quickTools: 2,
 			quickToolsTriggerMode: this.QUICKTOOLS_TRIGGER_MODE_TOUCH,
+			cursorController: true,
+			cursorControllerHaptics: true,
 			appFont: "",
 			editorFont: "Roboto Mono",
 			vibrateOnTap: true,
@@ -228,6 +230,7 @@ class Settings {
 			showShareButton: true,
 			appIcon: "default",
 			iconTheme: "builtin",
+			showWelcomeOnStart: true,
 		};
 		this.value = structuredClone(this.#defaultSettings);
 	}

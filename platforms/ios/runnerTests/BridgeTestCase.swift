@@ -14,7 +14,9 @@ class BridgeTestCase: XCTestCase {
     }
 
     func appWebView() async throws -> WKWebView {
-        for _ in 0..<100 {
+        // Cold hosted simulators can take close to a minute to finish the first page load.
+        let deadline = ContinuousClock.now + .seconds(90)
+        while ContinuousClock.now < deadline {
             for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
                 for window in scene.windows {
                     if let webView = findWebView(window), webView.url?.scheme == "acode", !webView.isLoading,
@@ -24,6 +26,12 @@ class BridgeTestCase: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
         }
         throw NSError(domain: "AcodeTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "App WebView not mounted"])
+    }
+
+    func webViewController(for webView: WKWebView) throws -> WebViewController {
+        var responder: UIResponder? = webView
+        while responder != nil, !(responder is WebViewController) { responder = responder?.next }
+        return try XCTUnwrap(responder as? WebViewController)
     }
 
     func editorWebView() async throws -> WKWebView {

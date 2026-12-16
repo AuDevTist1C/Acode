@@ -29,13 +29,17 @@ test.each([
 		return { ok: response };
 	});
 	const sockets = [];
-	await vm.runInNewContext(source, {
+	let finishNative;
+	const nativeReady = new Promise((resolve) => {
+		finishNative = resolve;
+	});
+	const boot = vm.runInNewContext(source, {
 		__DEV_MODE__: dev,
 		__DEV_HOST__: "192.168.1.2",
 		__DEV_PORT__: "4000",
 		__DEV_PROTO__: "https",
 		location,
-		window: { location, nativeReady: Promise.resolve() },
+		window: { location, nativeReady },
 		fetch,
 		AbortController,
 		console: { error: vi.fn() },
@@ -56,6 +60,10 @@ test.each([
 			}
 		},
 	});
+	await new Promise((resolve) => setImmediate(resolve));
+	expect(loaded).toEqual([`${assetOrigin}/build/native.js`]);
+	finishNative();
+	await boot;
 	await new Promise((resolve) => setImmediate(resolve));
 	expect(location.replace).not.toHaveBeenCalled();
 	expect(location.origin).toBe("https://localhost");
@@ -88,43 +96,10 @@ test.each([
 	true,
 	false,
 ])("startup recovery targets the correct platform (iOS: %s)", (ios) => {
-	const inline = fs
-		.readFileSync(new URL("../../src/index.html", import.meta.url), "utf8")
-		.matchAll(/<script>([\s\S]*?)<\/script>/g);
-	const startupScript = [...inline]
-		.map((match) => match[1])
-		.find((script) => script.includes("function startupErrorMessage("));
-	expect(startupScript).toBeDefined();
-	const attributes = {};
-	const events = {};
-	const window = {
-		webkit: ios
-			? { messageHandlers: { exec: { postMessage: vi.fn() } } }
-			: undefined,
-		addEventListener: (name, handler) => {
-			events[name] = handler;
-		},
-	};
-	const context = {
-		window,
-		localStorage: { getItem: () => null },
-		navigator: { userAgent: "Chrome/60.0" },
-		getComputedStyle: () => ({ backgroundColor: "#20202c" }),
-		document: {
-			documentElement: {
-				style: { setProperty: vi.fn() },
-				setAttribute: vi.fn(),
-			},
-			body: {
-				style: {},
-				classList: { contains: () => true },
-				setAttribute: (key, value) => {
-					attributes[key] = value;
-				},
-			},
-		},
-	};
-	vm.runInNewContext(startupScript, context);
+	const { attributes, events, context, startupScript } = runStartupScript({
+		ios,
+		userAgent: "Chrome/60.0",
+	});
 	if (ios) expect(attributes["data-small-msg"]).toBeUndefined();
 	else expect(attributes["data-small-msg"]).toContain("Android System WebView");
 	for (const name of ["error", "unhandledrejection"]) {
@@ -159,3 +134,88 @@ test.each([
 		ios ? "update your device software" : "update Android System WebView",
 	);
 });
+
+test("startup errors on a supported WebView do not blame the WebView", () => {
+	const { attributes, events } = runStartupScript({
+		ios: false,
+		userAgent: "Chrome/120.0",
+	});
+	expect(attributes["data-small-msg"]).toBeUndefined();
+	events.error({
+		message: "Fixture failed",
+		error: new Error("Fixture failed"),
+	});
+	expect(attributes["data-small-msg"]).toContain("Fixture failed");
+	expect(attributes["data-small-msg"]).not.toMatch(/WebView/);
+	expect(attributes["data-small-msg"]).toMatch(/reopen Acode/);
+});
+
+test("slow startup names the native calls still waiting for a reply", () => {
+	const { attributes, context, watchStartup } = runStartupScript({
+		ios: false,
+		userAgent: "Chrome/120.0",
+	});
+	context.window.Bridge = {
+		pendingCalls: () => [
+			{ name: "BuildInfo.init", since: 0 },
+			{ name: "File.requestAllPaths", since: 9000 },
+		],
+	};
+	context.now = 9000;
+	watchStartup();
+	expect(attributes["data-small-msg"]).toBeUndefined();
+	context.now = 12000;
+	watchStartup();
+	expect(attributes["data-small-msg"]).toBe(
+		"Acode is taking too long to start. Waiting for: BuildInfo.init (12s). WebView 120.",
+	);
+});
+
+function runStartupScript({ ios, userAgent }) {
+	const inline = fs
+		.readFileSync(new URL("../../src/index.html", import.meta.url), "utf8")
+		.matchAll(/<script>([\s\S]*?)<\/script>/g);
+	const startupScript = [...inline]
+		.map((match) => match[1])
+		.find((script) => script.includes("function startupErrorMessage("));
+	expect(startupScript).toBeDefined();
+	const attributes = {};
+	const events = {};
+	let watchStartup;
+	const window = {
+		webkit: ios
+			? { messageHandlers: { exec: { postMessage: vi.fn() } } }
+			: undefined,
+		addEventListener: (name, handler) => {
+			events[name] = handler;
+		},
+	};
+	const context = {
+		now: 0,
+		window,
+		localStorage: { getItem: () => null },
+		navigator: { userAgent },
+		getComputedStyle: () => ({ backgroundColor: "#20202c" }),
+		setInterval: (callback) => {
+			watchStartup = callback;
+		},
+		clearInterval: vi.fn(),
+		document: {
+			documentElement: {
+				style: { setProperty: vi.fn() },
+				setAttribute: vi.fn(),
+			},
+			body: {
+				style: {},
+				classList: { contains: () => true },
+				getAttribute: (key) => attributes[key] ?? null,
+				setAttribute: (key, value) => {
+					attributes[key] = value;
+				},
+			},
+		},
+	};
+	context.Date = { now: () => context.now };
+	vm.runInNewContext(startupScript, context);
+	return { attributes, events, context, startupScript, watchStartup };
+}
