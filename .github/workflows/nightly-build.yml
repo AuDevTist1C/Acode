@@ -175,7 +175,7 @@ jobs:
       - name: Build normal APK
         run: |
           bun dev/storage_manager.mjs y
-          bun run build -- dev apk
+          bun run build -- android dev apk
           mv platforms/android/app/build/outputs/apk/debug/app-debug.apk ${{ env.NORMAL_APK_PATH }}
 
       - name: Upload normal artifact
