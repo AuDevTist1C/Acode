@@ -16,7 +16,14 @@ xterm.js ──ws/http──▶ TerminalServer (Swift, 127.0.0.1:8767)
 and whose input, resize and hangup go straight to the guest tty. Terminal I/O
 therefore never uses emulated sockets, epoll or threads, and the guest pty still
 provides job control, termios and `SIGWINCH`. `init-alpine.sh --prepare` runs
-once per boot; each terminal then starts `bash --rcfile /initrc -i` directly.
+once per boot. Each terminal starts `bash --rcfile /acode-assets/initrc -i`.
+This sources the existing `/initrc` and replaces the stock Bash prompt in
+memory to avoid starting two subshells each time the prompt is drawn.
+It also loads [session-local Node and npm wrappers](../WebTerminal/README.md)
+when WebKit is ready. The installed root filesystem and home directory stay
+in place across app updates. The Node limits below apply to Linux commands.
+The Swift session sends the first output after an idle period immediately
+and batches bursts for up to 8 ms, flushing earlier at 8 KiB.
 The AXS binary stays in the guest as `axs` for users and plugins.
 
 The native Executor services use guest processes and pipes. Apple
@@ -69,6 +76,9 @@ SIGUSR1` in Xcode's debug console, then `continue`.
   allowing Bun to remove directory locks.
 - `/proc/stat` includes all ten CPU counters and `/proc/<pid>/stat` reports
   immutable process start ticks for process inspection and daemon identity checks.
+- Read-only `NETLINK_ROUTE` link/address dumps translate host interfaces for
+  musl `getifaddrs`, Node's `os.networkInterfaces()` and Vite's `--host` startup.
+  Routing changes, multicast subscriptions and `sendmsg` requests are unsupported.
 - `kernel/group.c` handles the last terminal session member exiting after its
   session leader has been reaped.
 - Synchronous memory and illegal-instruction faults restore default handling if
@@ -79,6 +89,8 @@ SIGUSR1` in Xcode's debug console, then `continue`.
   invalidation during Bun's JIT writes, using 2 MiB per guest address space.
 - Block-cache hashing removes ARM64 instruction-alignment bits so all existing
   buckets are used, without increasing cache allocation.
+- A read miss in the address translation cache preserves pending writes.
+  Instruction fetches no longer mark freshly translated code for invalidation.
 - `kernel/exit.c` clears the exiting leader's thread-local pointer before its
   parent can reap it, preventing pthread cleanup from accessing a freed task.
 - `Bridge/AlpineFaults.c` reuses upstream ARM64 fault recovery and delegates faults
@@ -102,10 +114,38 @@ guest file operations through the existing Executor API.
 
 This is Linux userspace emulation, not Android proot. APK packages run as ARM64
 Linux programs, but support still depends on the emulator's instructions and
-syscalls. Upstream forces Node to run without JIT and with a 512 MiB old-space
-limit; V8 WebAssembly and packages requiring unsupported syscalls may not work.
-The injected `--no-expose-wasm` flag suppresses V8's conflicting-flag warning;
-it does not enable WebAssembly.
+syscalls. Node keeps JavaScript interpreted, V8 background work disabled and a
+512 MiB old-space limit. The settings in `kernel/node_flags.c` disable the
+JavaScript compilers individually instead of using `--jitless`, which also
+disables WebAssembly and breaks Vite's Node/Undici dependency chain. WebAssembly
+uses V8's Liftoff baseline compiler without tier-up; its generated ARM64 code is
+interpreted inside the guest, not executed natively by iOS. Packages requiring
+unsupported instructions or syscalls may still fail.
+Node rejects V8 flags its engine does not know, so the runtime reads the V8
+version embedded in each `node` binary (from its ELF `.rodata` section) once per
+app launch and passes only the flags that version accepts. Node 16 to 24,
+including versions installed outside `apk`, were verified to start without extra
+configuration. When the version cannot be read, only flags accepted by Node 14
+and later are passed, which leaves the Sparkplug and Maglev compilers at their
+defaults. Interpreted JavaScript makes
+`npm install` and Node startup noticeably slower than on Android.
+On iOS, shell preparation supplies npm global defaults in `/acode/npmrc`:
+`loglevel=info` and `foreground-scripts=true`. Ordinary installs display
+fetch/build activity while retaining npm's default automatic security audit.
+Foreground scripts improve visibility, not installation speed. Existing global
+settings are migrated once, when `/acode/npmrc` is absent, from `/etc/npmrc`
+(or `/usr/etc/npmrc` if the former is absent). Later package installs do not
+re-import global settings. User/project npmrc files and command-line options
+override these defaults. Preparation also applies them to existing installations
+without replacing user choices; configuration failures warn and leave terminal
+setup running. This block in the shared setup script is iOS-only.
+
+Local terminal HTTP(S) links open inside Acode so switching to an external browser
+does not suspend the guest server. Each terminal preview uses a separate ephemeral
+website data store: cookies and logins last for that window only. SSH sessions and
+non-local links retain the external-browser confirmation. Preview presentation
+failures are reported without automatically switching apps.
+
 Bun (including compiled CLIs such as OpenCode) keeps baseline JIT for FFI, while
 optimizing/concurrent JIT and concurrent garbage collection are disabled through
 `BUN_JSC_` guest settings. iOS shell setup installs
@@ -118,11 +158,70 @@ Physical-device performance, memory pressure and background behavior need their
 own validation. iOS backups preserve Linux metadata and exclude host mounts;
 Android proot backup archives have a different layout.
 
+`AlpineNodeTests` exercises WebAssembly, `MessageChannel`, worker threads,
+loopback fetch and network interfaces, plus Vite 8.3.8 with React 19.2.4 and React
+plugin 6.0.0 through `npm run dev` on a fixed free port and `npm run build`. It
+needs the npm registry. Hosted CI skips it with the other Alpine suites because
+guest-process exits have been observed on hosted runners. To opt in, manually
+run the **Native Tests** workflow with `alpine_node_tests` enabled. Before release,
+run `runnerTests/AlpineNodeTests` on a simulator and check a physical device. The
+native `alpineNative.test.js` checks, run by the unit tests on macOS and Linux,
+validate Linux interface-message encoding, V8 flag selection, and the Node
+scanner's file guards, cache invalidation and I/O failure recovery with memory
+sanitizers when the sanitizer runtime is available.
+
+Large private no-reserve heaps fault in adjacent 4 KiB guest pages up to one
+host page at a time. The guest still checks permissions separately for each
+page. To exercise this with concurrent heap writes in Alpine, install `gcc`
+and `musl-dev` on a disposable guest and run
+`cc -O2 -fno-builtin -pthread lazy-heap.c && ./a.out` from `Alpine/Tests`.
+The probe also checks the thread CPU clock used by Dart. The official Linux
+Dart SDK requires glibc. Alpine's gcompat alone failed to load SDK 3.14.3.
+
+### Measuring terminal performance
+
+On a disposable simulator, set the `ACODE_TERMINAL_BENCHMARK` environment
+variable in Xcode's Test action and run `runnerTests/AlpinePerformanceTests`.
+Use `shell` for the stock terminal or a comma-separated list such as
+`shell,node,vite,opencode`. The test skips by default. Install Node and npm
+for the Node and Vite workloads, and put OpenCode on the shell PATH for its
+workload. Vite needs the npm registry for an untimed installation before
+the timed offline reinstall. Use `opencode-install,opencode` to install
+`opencode-ai@1.19.6` from npm into a fresh prefix with an empty cache and
+launch that copy. The `opencode` workload measures the full English UI with
+a temporary home, five 15-character inputs, clearing each input and exiting.
+No provider request is sent. Run `opencode-mini` separately to measure
+`opencode --mini --no-replay`.
+
+The `TERMINAL_BENCHMARK` log records milliseconds. Each echo sample contains
+the time to the first WebSocket response and the additional time to xterm's
+render event. The prompts workload runs 20 shell builtins. Compare repeated
+runs on the same simulator with identical packages, separately from profiling.
+On iOS, `TERMINAL_PEAK_MIB` records peak app physical footprint for the
+process lifetime, excluding WebKit's separate processes. Run one workload
+per fresh app process for comparable peaks. The JavaScript fixture can
+also run in the Android test WebView.
+
+On ARM64 Alpine, npm installed both the glibc and musl binaries for
+`opencode-ai@1.19.6`. For a smaller install of this release, the musl
+package can also run directly. It does not register an `opencode` command.
+
+```sh
+npm install -g --no-audit --no-fund opencode-linux-arm64-musl@1.19.6
+"$(npm root -g)/opencode-linux-arm64-musl/bin/opencode" --mini --no-replay
+```
+
+For a separate OpenCode web preview, run
+`BUN_OPTIONS=--smol OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 opencode web --hostname 127.0.0.1`
+and open the printed local URL inside Acode. This loaded the project screen
+with OpenCode 1.19.6 on the simulator. The full terminal UI can still stall
+during startup and typing. Measure CLI latency in the terminal itself.
+
 ### Pi coding agent
 
 The npm package `pi` is a numeric calculator. The coding agent is
-`@earendil-works/pi-coding-agent`. Its Node entry point requires WebAssembly,
-so launch it explicitly with Bun on iOS:
+`@earendil-works/pi-coding-agent`. The previously validated iOS launch used Bun;
+its Node entry point has not been revalidated with the WebAssembly changes:
 
 ```sh
 npm uninstall -g pi # Only if the unrelated calculator was installed.

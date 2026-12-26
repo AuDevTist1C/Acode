@@ -7,12 +7,22 @@ export type NativeExec = (
 	service: string,
 	action: string,
 	args?: unknown[],
+	onRelease?: () => void,
 ) => void;
 export interface NativeReply {
 	id: number;
 	keep?: boolean;
 	status: number;
 	data?: unknown;
+}
+export interface NativeTransport {
+	exec: NativeExec;
+	/** Calls still waiting for their first reply, oldest first. */
+	pendingCalls(): PendingCall[];
+}
+export interface PendingCall {
+	name: string;
+	since: number;
 }
 export type NativeSender = (
 	service: string,
@@ -28,7 +38,11 @@ export default function bridge(service: string) {
 		error: NativeCallback,
 		action: string,
 		args: unknown[] = [],
-	) => Bridge.exec(success, error, service, action, args);
+		onRelease?: () => void,
+	) =>
+		onRelease
+			? Bridge.exec(success, error, service, action, args, onRelease)
+			: Bridge.exec(success, error, service, action, args);
 	const call = <T = void>(action: string, args: unknown[] = []): Promise<T> =>
 		new Promise((resolve, reject) => exec(resolve, reject, action, args));
 	return Object.assign(call, { exec });
@@ -37,12 +51,21 @@ export default function bridge(service: string) {
 export function createTransport(send: NativeSender) {
 	const callbacks = new Map<
 		number,
-		{ success: NativeCallback; error: NativeCallback }
+		{ success: NativeCallback; error: NativeCallback; onRelease?: () => void }
 	>();
+	const unanswered = new Map<number, PendingCall>();
 	let callbackId = 0;
-	const exec: NativeExec = (success, error, service, action, args = []) => {
+	const exec: NativeExec = (
+		success,
+		error,
+		service,
+		action,
+		args = [],
+		onRelease,
+	) => {
 		const id = ++callbackId;
-		callbacks.set(id, { success, error });
+		callbacks.set(id, { success, error, onRelease });
+		unanswered.set(id, { name: `${service}.${action}`, since: Date.now() });
 		try {
 			const encoded = args.map((value) =>
 				Object.prototype.toString.call(value) === "[object ArrayBuffer]"
@@ -53,6 +76,8 @@ export function createTransport(send: NativeSender) {
 				throw new Error(`Native service rejected ${service}.${action}`);
 		} catch (exception) {
 			callbacks.delete(id);
+			unanswered.delete(id);
+			onRelease?.();
 			if (error)
 				error(
 					exception instanceof Error ? exception.message : String(exception),
@@ -61,9 +86,13 @@ export function createTransport(send: NativeSender) {
 		}
 	};
 	const receive = ({ id, keep, status, data }: NativeReply) => {
+		unanswered.delete(id);
 		const callback = callbacks.get(id);
 		if (!callback) return;
-		if (!keep) callbacks.delete(id);
+		if (!keep) {
+			callbacks.delete(id);
+			callback.onRelease?.();
+		}
 		if (status === 0) return;
 		const listener = status === 1 ? callback.success : callback.error;
 		const payload = data as { kind?: string; data?: unknown[] } | undefined;
@@ -73,7 +102,8 @@ export function createTransport(send: NativeSender) {
 				: [decode(data)]),
 		);
 	};
-	return { exec, receive };
+	const pendingCalls = () => [...unanswered.values()];
+	return { exec, receive, pendingCalls };
 }
 
 function decode(value: unknown): unknown {

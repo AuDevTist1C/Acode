@@ -13,6 +13,7 @@ final class PreviewViewController: UIViewController {
     let progress = UIActivityIndicatorView(style: .medium)
     let menuButton = UIButton(type: .system)
     var consoleVisible = false
+    var swipeNavigatesBack = false
     var consoleAvailable = false
     var disableCache = false
     var showTools = true
@@ -32,21 +33,25 @@ final class PreviewViewController: UIViewController {
     private(set) var isClosed = false
     private var observations: [NSKeyValueObservation] = []
     private var contextMenu: WebContextMenu?
+    private var touchEnd: WebTouchEnd?
     private var contentBottom: NSLayoutConstraint?
     private var contentFollowsKeyboard = true
 
-    init(url: URL, theme: [String: Any], console: Bool) {
+    init(url: URL, theme: [String: Any], console: Bool, ephemeral: Bool = false, dataStore: WKWebsiteDataStore? = nil) {
         initialURL = url
         self.theme = theme
         consoleOnly = console
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "A0C0DE00-0000-4000-8000-000000000001")!)
+        configuration.websiteDataStore = dataStore ?? (ephemeral ? .nonPersistent() : WKWebsiteDataStore(forIdentifier: UUID(uuidString: "A0C0DE00-0000-4000-8000-000000000001")!))
         configuration.allowsInlineMediaPlayback = true
         configuration.preferences.isElementFullscreenEnabled = true
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init(nibName: nil, bundle: nil)
         contextMenu = WebContextMenu(webView: webView)
-        modalPresentationStyle = .fullScreen
+        touchEnd = WebTouchEnd(webView: webView)
+        // Over full screen keeps the app visible behind a swipe back.
+        modalPresentationStyle = .overFullScreen
+        modalPresentationCapturesStatusBarAppearance = true
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -70,7 +75,8 @@ final class PreviewViewController: UIViewController {
         configureToolbar(foreground: foreground)
         for child in [toolbar, content] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
         content.addSubview(webView)
-        contentBottom = content.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
+        contentBottom = content.bottomAnchor.constraint(equalTo: ProcessInfo.processInfo.isiOSAppOnMac
+            ? view.safeAreaLayoutGuide.bottomAnchor : view.keyboardLayoutGuide.topAnchor)
         contentBottom?.isActive = true
         NSLayoutConstraint.activate([
             toolbar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
@@ -91,6 +97,7 @@ final class PreviewViewController: UIViewController {
             },
         ]
         updateMenu()
+        installSwipeBack()
         load(initialURL)
     }
 
@@ -116,7 +123,7 @@ final class PreviewViewController: UIViewController {
     func prepareNavigation(_ action: @escaping @MainActor @Sendable () -> Void) {
         guard !isClosed else { return }
         if disableCache {
-            webView.configuration.websiteDataStore.removeData(ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache], modifiedSince: .distantPast) { [weak self] in
+            webView.configuration.websiteDataStore.removeData(ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache], modifiedSince: Date(timeIntervalSince1970: 0)) { [weak self] in
                 guard let self, !self.isClosed else { return }
                 action()
             }
@@ -126,7 +133,7 @@ final class PreviewViewController: UIViewController {
     var dialogPresenter: UIViewController? { isClosed ? nil : (isViewLoaded && view.window != nil ? self : auxiliaryPresenter) }
 
     @objc private func keyboardFrameChanged(_ notification: Notification) {
-        guard !isClosed, let window = viewIfLoaded?.window,
+        guard !isClosed, !ProcessInfo.processInfo.isiOSAppOnMac, let window = viewIfLoaded?.window,
               let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
         // iOS 26 can leave the keyboard guide above the safe area after dismissal.
         let visible = view.bounds.intersection(view.convert(frame, from: window.screen.coordinateSpace)).height > 0
@@ -143,13 +150,15 @@ final class PreviewViewController: UIViewController {
         }
     }
 
-    @objc func close() {
+    @objc func close() { dismissPreview(animated: true) }
+
+    func dismissPreview(animated: Bool) {
         isClosed = true
         pendingDialog?(); pendingDialog = nil
         let dialog = activeDialog; activeDialog = nil
         webView.stopLoading()
         let completion = onClose; onClose = nil
-        if let presenter = presentingViewController { presenter.dismiss(animated: true) { completion?() } }
+        if let presenter = presentingViewController { presenter.dismiss(animated: animated) { completion?() } }
         else if let dialog, dialog.presentingViewController != nil { dialog.dismiss(animated: false) { completion?() } }
         else { completion?() }
     }

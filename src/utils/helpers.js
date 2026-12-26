@@ -11,6 +11,13 @@ import path from "./Path";
 import Uri from "./Uri";
 import Url from "./Url";
 
+/** Opening text peaks at about this many times its size across the app and its WebView. */
+const OPEN_MEMORY_FACTOR = 8;
+/** Bytes. Android can report no memory to spare long before a file this small fails to open. */
+const SMALL_FILE_SIZE = 5_000_000;
+const MEMORY_ERROR =
+	/OutOfMemoryError|allocation failed|Invalid string length/i;
+
 export default {
 	/**
 	 * @deprecated This method is deprecated, use 'encodings.decode' instead.
@@ -104,7 +111,7 @@ export default {
 	},
 	/**
 	 * Gets error message from error object
-	 * @param {Error} err
+	 * @param {unknown} err
 	 * @param  {...string} args
 	 */
 	errorMessage(err, ...args) {
@@ -161,6 +168,9 @@ export default {
 		if (/ENOSPC|No space left on device/i.test(msg)) {
 			return strings["error-no-space"];
 		}
+		if (MEMORY_ERROR.test(msg)) {
+			return strings["error-no-memory"];
+		}
 		if (
 			/UnknownHostException|ConnectException|SocketTimeoutException|ECONNREFUSED|ETIMEDOUT/i.test(
 				msg,
@@ -177,7 +187,7 @@ export default {
 	 * @returns {PromiseLike<void>}
 	 */
 	error(err, ...args) {
-		if (err.code === 0) {
+		if (err?.code === 0) {
 			toast(err);
 			return;
 		}
@@ -189,11 +199,11 @@ export default {
 
 		let msg = this.errorMessage(err, ...args);
 		const base = this.errorMessage(err);
-		const friendly = this.friendlyErrorMessage(base);
+		const friendly = err?.cause ? base : this.friendlyErrorMessage(base);
 		if (friendly) {
 			// Keep the raw native message for bug reports, but out of the way
 			const raw = document.createElement("div");
-			raw.textContent = base;
+			raw.textContent = err?.cause ? this.errorMessage(err.cause) : base;
 			const extra = msg.slice(base.length);
 			msg = `${friendly}${extra}<details class="error-details"><summary>${strings["error details"]}</summary><code>${raw.innerHTML}</code></details>`;
 		}
@@ -223,6 +233,13 @@ export default {
 		} catch (e) {
 			return null;
 		}
+	},
+	/**
+	 * Mode the user chose for files with this file's extension
+	 * @param {string} filename
+	 */
+	getAssociatedMode(filename) {
+		return this.parseJSON(localStorage.modeassoc)?.[path.extname(filename)];
 	},
 	/**
 	 * Checks whether given type is directory or not
@@ -547,6 +564,33 @@ export default {
 	getStatMtime(stat) {
 		return this.normalizeMtime(
 			stat?.modifiedDate ?? stat?.lastModified ?? stat?.mtime,
+		);
+	},
+	/**
+	 * Whether an operation failed because memory ran out.
+	 * @param {Error|string} error
+	 * @returns {boolean}
+	 */
+	isMemoryError(error) {
+		return MEMORY_ERROR.test(this.errorMessage(error));
+	},
+	/**
+	 * Whether opening a file as text can use up the device's memory.
+	 * Files of unknown size count as small.
+	 * @param {{length?: number, size?: number}} [stat]
+	 */
+	isLargeFile(stat) {
+		return Number(stat?.length ?? stat?.size) > SMALL_FILE_SIZE;
+	},
+	/**
+	 * Whether the device has the memory to open a file as text.
+	 * @param {{length?: number, size?: number}} [stat]
+	 */
+	hasMemoryToOpen(stat) {
+		if (!this.isLargeFile(stat)) return true;
+		const size = Number(stat.length ?? stat.size);
+		return (
+			window.Android?.hasDeviceMemoryFor?.(size * OPEN_MEMORY_FACTOR) ?? true
 		);
 	},
 	isBinary(file) {

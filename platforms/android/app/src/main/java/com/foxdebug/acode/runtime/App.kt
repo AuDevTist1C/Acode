@@ -51,8 +51,8 @@ class Host(val activity: BaseWebActivity) {
     val context: Context
         get() = activity
 
-    val threadPool: ExecutorService?
-        get() = RuntimeBaseApplication.instance!!.threadPool
+    val threadPool: ExecutorService
+        get() = RuntimeBaseApplication.threadPool
 
     fun hasPermission(permission: String): Boolean {
         return (ActivityCompat.checkSelfPermission(activity, permission) ==
@@ -72,7 +72,9 @@ class Host(val activity: BaseWebActivity) {
         activity.runOnUiThread(Runnable {
             val id = requestId++
             permissionRequests[id] = Request(service, code)
-            ActivityCompat.requestPermissions(activity, permissions, id)
+            // ActivityCompat drops POST_NOTIFICATIONS below Android 13 without
+            // reporting a result, which leaves the caller waiting forever.
+            activity.requestPermissions(permissions, id)
         })
     }
 

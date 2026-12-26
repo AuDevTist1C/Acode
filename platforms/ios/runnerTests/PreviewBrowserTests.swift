@@ -4,6 +4,16 @@ import WebKit
 
 @MainActor
 final class PreviewBrowserTests: BridgeTestCase {
+    func testTerminalPreviewsUseSeparateEphemeralStorage() throws {
+        let url = try XCTUnwrap(URL(string: "http://localhost:3000"))
+        let first = PreviewViewController(url: url, theme: [:], console: false, ephemeral: true)
+        let second = PreviewViewController(url: url, theme: [:], console: false, ephemeral: true)
+        let regular = PreviewViewController(url: url, theme: [:], console: false)
+        XCTAssertFalse(first.webView.configuration.websiteDataStore.isPersistent)
+        XCTAssertFalse(first.webView.configuration.websiteDataStore === second.webView.configuration.websiteDataStore)
+        XCTAssertTrue(regular.webView.configuration.websiteDataStore.isPersistent)
+    }
+
     func testConsoleFocusKeepsScaleAndFitsAboveKeyboard() async throws {
         let app = try await editorWebView()
         var responder: UIResponder? = app
@@ -118,7 +128,8 @@ final class PreviewBrowserTests: BridgeTestCase {
     }
 
     func presentedBrowser(_ controller: WebViewController) async throws -> PreviewViewController {
-        for _ in 0..<100 {
+        let deadline = ContinuousClock.now + .seconds(pageLoadTimeoutSeconds)
+        while ContinuousClock.now < deadline {
             if let browser = controller.presentedViewController as? PreviewViewController, !browser.isBeingPresented { return browser }
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -146,7 +157,8 @@ final class PreviewBrowserTests: BridgeTestCase {
     }
 
     func waitForPage(_ webView: WKWebView, expression: String) async throws {
-        for _ in 0..<100 {
+        let deadline = ContinuousClock.now + .seconds(pageLoadTimeoutSeconds)
+        while ContinuousClock.now < deadline {
             if !webView.isLoading, (try? await webView.evaluateJavaScript(expression)) as? Bool == true { return }
             try await Task.sleep(for: .milliseconds(100))
         }

@@ -484,12 +484,20 @@ function FileBrowserInclude(mode, info, doesOpenLast = true) {
 
 			switch (action) {
 				case "settings": {
-					filesSettings().show();
-					const onshow = () => {
-						$page.off("show", onshow);
+					const { sortByName, showHiddenFiles } = appSettings.value.fileBrowser;
+					const settings = filesSettings();
+					settings.onClose(() => {
+						const { fileBrowser } = appSettings.value;
+						if (
+							fileBrowser.sortByName === sortByName &&
+							fileBrowser.showHiddenFiles === showHiddenFiles
+						)
+							return;
+						// Every cached folder is already sorted and filtered.
+						cachedDir.clear();
 						reload();
-					};
-					$page.on("show", onshow);
+					});
+					settings.show();
 					break;
 				}
 
@@ -1284,15 +1292,23 @@ function FileBrowserInclude(mode, info, doesOpenLast = true) {
 
 			if (!url && action === "open" && isDir && !isOpenDoc && !isContextMenu) {
 				loader.hide();
-				util.addPath(name, uuid).then((res) => {
-					const storage = allStorages.find((storage) => storage.uuid === uuid);
-					storage.url = res.uri;
-					storage.name = res.name;
-					name = res.name;
-					updateStorage(storage, false);
-					url = res.uri;
-					folder();
-				});
+				util
+					.addPath(name, uuid)
+					.then((res) => {
+						if (!res) return;
+						const storage = allStorages.find(
+							(storage) => storage.uuid === uuid,
+						);
+						storage.url = res.uri;
+						storage.name = res.name;
+						name = res.name;
+						updateStorage(storage, false);
+						url = res.uri;
+						folder();
+					})
+					.catch((error) => {
+						if (error) helpers.error(error);
+					});
 				return;
 			}
 
@@ -1771,6 +1787,7 @@ function FileBrowserInclude(mode, info, doesOpenLast = true) {
 				});
 
 				project = await select(strings["new project"], options);
+				if (!project) return;
 				loader.create(project, strings.loading + "...");
 				projectFiles = await projects.get(project).files();
 				loader.destroy();
@@ -2016,12 +2033,13 @@ function FileBrowserInclude(mode, info, doesOpenLast = true) {
 			util
 				.addPath()
 				.then((res) => {
+					if (!res) return;
 					storageList.push(res);
 					localStorage.storageList = JSON.stringify(storageList);
 					reload();
 				})
 				.catch((err) => {
-					helpers.error(err);
+					if (err) helpers.error(err);
 				});
 		}
 	});

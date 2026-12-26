@@ -39,6 +39,11 @@ declare type LangStrings = {
 	"file is not supported": string;
 	"file not supported": string;
 	"file too large": string;
+	"open large file": string;
+	"open anyway": string;
+	"max file size": string;
+	"settings-info-editor-max-file-size": string;
+	"error-no-memory": string;
 	"file renamed": string;
 	"file saved": string;
 	"folder added": string;
@@ -922,6 +927,26 @@ declare type LangStrings = {
 	"files not saved count": string;
 	"use native index": string;
 	"use native index hint": string;
+	"store timeout": string;
+	"store not supported": string;
+	"store disconnected": string;
+	"store temporarily unavailable": string;
+	"store purchases unavailable": string;
+	"sponsor tier unavailable": string;
+	"store purchase not started": string;
+	"store request failed": string;
+	"sponsor already owned": string;
+	"store purchase not found": string;
+	"store network error": string;
+	"store error code": string;
+	"sponsor confirmation pending": string;
+	"sponsor recovery failed": string;
+	"cursor controller": string;
+	"cursor controller haptics": string;
+	"settings-info-app-cursor-controller": string;
+	"settings-info-app-cursor-controller-haptics": string;
+	"show welcome on startup": string;
+	"settings applied": string;
 };
 
 declare var strings: LangStrings;
