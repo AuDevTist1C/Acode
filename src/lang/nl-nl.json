@@ -925,6 +925,7 @@
 	"files not saved count": "Niet-opgeslagen bestanden: {count}",
 	"use native index": "Native index gebruiken",
 	"use native index hint": "Zoek sneller in lokale mappen met de native bestandsindex.",
+	"replace all confirm": "Replace {matches} matches in {files} files?",
 	"store timeout": "Het verzoek aan de store is verlopen. Probeer het opnieuw.",
 	"store not supported": "In-app-aankopen worden op dit apparaat niet ondersteund.",
 	"store disconnected": "De store is niet beschikbaar of kan het aankoopscherm nu niet openen. Ga terug naar de app en probeer het opnieuw.",

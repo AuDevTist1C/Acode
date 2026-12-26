@@ -922,6 +922,7 @@
 	"files not saved count": "Files not saved: {count}",
 	"use native index": "Use native index",
 	"use native index hint": "Search local folders faster using the native file index.",
+	"replace all confirm": "Replace {matches} matches in {files} files?",
 	"faqs load failed": "Unable to load FAQs. Please try again.",
 	"faqs empty": "No FAQs are available yet.",
 	"retry": "Retry",

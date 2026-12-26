@@ -922,6 +922,7 @@
 	"files not saved count": "{count} fájl nem lett mentve",
 	"use native index": "Natív index használata",
 	"use native index hint": "Gyorsabban kereshet a helyi mappákban a natív fájlindex használatával.",
+	"replace all confirm": "Replace {matches} matches in {files} files?",
 	"faqs load failed": "Nem sikerült betölteni a gyakori kérdéseket. Próbálja újra.",
 	"faqs empty": "Még nincsenek elérhető gyakori kérdések.",
 	"retry": "Újra",

@@ -925,6 +925,7 @@
 	"files not saved count": "Files not saved: {count}",
 	"use native index": "Use native index",
 	"use native index hint": "Search local folders faster using the native file index.",
+	"replace all confirm": "Replace {matches} matches in {files} files?",
 	"store timeout": "The store request timed out. Please try again.",
 	"store not supported": "In-app purchases are not supported on this device.",
 	"store disconnected": "The store is unavailable or cannot open the purchase sheet right now. Return to the app and try again.",

@@ -922,6 +922,7 @@
 	"files not saved count": "File tidak tersimpan: {count}",
 	"use native index": "Gunakan indeks bawaan",
 	"use native index hint": "Cari folder lokal lebih cepat menggunakan indeks file bawaan sistem.",
+	"replace all confirm": "Replace {matches} matches in {files} files?",
 	"faqs load failed": "Gagal memuat FAQ. Silakan coba lagi.",
 	"faqs empty": "Belum ada FAQ yang tersedia.",
 	"retry": "Coba lagi",

@@ -922,6 +922,7 @@
 	"files not saved count": "未儲存檔案：{count}",
 	"use native index": "使用原生檔案索引",
 	"use native index hint": "使用原生檔案索引加快搜尋本機資料夾。",
+	"replace all confirm": "Replace {matches} matches in {files} files?",
 	"faqs load failed": "常見問題載入失敗，請重試。",
 	"faqs empty": "目前尚無常見問題。",
 	"retry": "重試",

@@ -922,6 +922,7 @@
 	"files not saved count": "未保存文件：{count}",
 	"use native index": "使用原生文件索引",
 	"use native index hint": "使用原生文件索引加快本地文件夹的搜索速度。",
+	"replace all confirm": "Replace {matches} matches in {files} files?",
 	"faqs load failed": "常见问题加载失败，请重试。",
 	"faqs empty": "暂无常见问题。",
 	"retry": "重试",
