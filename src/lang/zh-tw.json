@@ -955,5 +955,6 @@
 	"pro theme included": "{theme} is included in Acode Pro.",
 	"pro benefit themes": "{count} more app themes, plus your own custom theme",
 	"pro benefit icon": "The Acode Pro app icon, and all other icons without ads",
-	"pro benefit open source": "Support the open source Acode project"
+	"pro benefit open source": "Support the open source Acode project",
+	"replace all confirm": "Replace {matches} matches in {files} files?"
 }

@@ -959,6 +959,7 @@ declare type LangStrings = {
 	"prompt discover views consent message": string;
 	"count discover views": string;
 	"settings-info-app-count-discover-views": string;
+	"replace all confirm": string;
 };
 
 declare var strings: LangStrings;
