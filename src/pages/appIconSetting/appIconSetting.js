@@ -6,6 +6,7 @@ import selectAppIcon from "lib/appIconSelection";
 import { APP_ICONS } from "lib/appIcons";
 import restoreTheme from "lib/restoreTheme";
 import appSettings from "lib/settings";
+import openProPage from "pages/pro";
 
 let activeDialog;
 let nextDialogId = 0;
@@ -67,10 +68,15 @@ export default function appIconSetting() {
 			if (loading === value) return;
 			loading = value;
 			$dialog.inert = value;
-			if (value) loader.create(strings["app icon"], strings["loading..."]);
-			else loader.destroy();
+			if (value) {
+				loader.create(strings["app icon"], strings["loading..."], {
+					timeout: 1_000,
+					oncancel: close,
+				});
+			} else loader.destroy();
 		},
 		onChange: close,
+		onRequirePro: offerPro,
 	};
 
 	activeDialog = closed;
@@ -106,6 +112,13 @@ export default function appIconSetting() {
 			},
 			document.body.classList.contains("no-animation") ? 0 : 180,
 		);
+	}
+
+	async function offerPro() {
+		// Dialogs stack above pages, so the picker would cover the Pro page.
+		close();
+		await closed;
+		if (await openProPage({ source: "icon" })) appIconSetting();
 	}
 
 	function clickHandler(e) {

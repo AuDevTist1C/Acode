@@ -18,7 +18,7 @@ import {
 	executeCommand as runCommand,
 } from "cm/commandRegistry";
 import { default as lspApi } from "cm/lsp/api";
-import lspClientManager from "cm/lsp/clientManager";
+import { getLoadedLspClient, setLspOptions } from "cm/lsp/clientLoader";
 import { registerLspFormatter } from "cm/lsp/formatter";
 import {
 	addMode,
@@ -35,7 +35,12 @@ import Page from "components/page";
 import palette from "components/palette";
 import settingsPage from "components/settingsPage";
 import SideButton from "components/sideButton";
-import { TerminalManager, TerminalThemeManager } from "components/terminal";
+import {
+	getLoadedTerminalManager,
+	loadTerminalManager,
+} from "components/terminal/loader";
+import TerminalThemeManager from "components/terminal/terminalThemeManager";
+import TerminalTouchSelection from "components/terminal/terminalTouchSelection";
 import toast from "components/toast";
 import tutorial from "components/tutorial";
 import alert from "dialogs/alert";
@@ -86,6 +91,7 @@ import Color from "utils/color";
 import encodings, { decode, encode } from "utils/encodings";
 import helpers from "utils/helpers";
 import KeyboardEvent from "utils/keyboardEvent";
+import toCssUrl from "utils/toCssUrl";
 import Url from "utils/Url";
 import config from "./config";
 import quickToolsAdapters from "./quickToolsAdapter";
@@ -248,8 +254,10 @@ class Acode {
 		const lspModule = {
 			...lspApi,
 			clientManager: {
-				setOptions: (options) => lspClientManager.setOptions(options),
-				getActiveClients: () => lspClientManager.getActiveClients(),
+				setOptions: (options) => setLspOptions(options),
+				// No client can be active before the client module has loaded.
+				getActiveClients: () =>
+					getLoadedLspClient()?.clientManager.getActiveClients() ?? [],
 			},
 		};
 
@@ -296,20 +304,24 @@ class Acode {
 		};
 
 		const terminalTouchSelectionMoreOptions = {
-			add: (option) => TerminalManager.addTouchSelectionMoreOption(option),
-			remove: (id) => TerminalManager.removeTouchSelectionMoreOption(id),
-			list: () => TerminalManager.getTouchSelectionMoreOptions(),
+			add: (option) => TerminalTouchSelection.addMoreOption(option),
+			remove: (id) => TerminalTouchSelection.removeMoreOption(id),
+			list: () => TerminalTouchSelection.getMoreOptions(),
 		};
 
 		const terminalModule = {
-			create: (options) => TerminalManager.createTerminal(options),
-			createLocal: (options) => TerminalManager.createLocalTerminal(options),
-			createServer: (options) => TerminalManager.createServerTerminal(options),
-			get: (id) => TerminalManager.getTerminal(id),
-			getAll: () => TerminalManager.getAllTerminals(),
+			create: async (options) =>
+				(await loadTerminalManager()).createTerminal(options),
+			createLocal: async (options) =>
+				(await loadTerminalManager()).createLocalTerminal(options),
+			createServer: async (options) =>
+				(await loadTerminalManager()).createServerTerminal(options),
+			// No terminal can exist before the manager has loaded.
+			get: (id) => getLoadedTerminalManager()?.getTerminal(id) ?? null,
+			getAll: () => getLoadedTerminalManager()?.getAllTerminals() ?? new Map(),
 			write: (id, data) => this.#secureTerminalWrite(id, data),
-			clear: (id) => TerminalManager.clearTerminal(id),
-			close: (id) => TerminalManager.closeTerminal(id),
+			clear: (id) => getLoadedTerminalManager()?.clearTerminal(id),
+			close: async (id) => (await loadTerminalManager()).closeTerminal(id),
 			moreOptions: terminalTouchSelectionMoreOptions,
 			touchSelection: {
 				moreOptions: terminalTouchSelectionMoreOptions,
@@ -389,7 +401,7 @@ class Acode {
 		this.define("fonts", fonts);
 		this.define("toast", toast);
 		this.define("alert", alert);
-		this.define("select", select);
+		this.define("select", pluginSelect);
 		this.define("loader", loader);
 		this.define("dialogBox", dialog);
 		this.define("prompt", prompt);
@@ -553,7 +565,7 @@ class Acode {
 		}
 
 		// If all security checks pass, proceed with writing
-		return TerminalManager.writeToTerminal(id, data);
+		return getLoadedTerminalManager()?.writeToTerminal(id, data);
 	}
 
 	/**
@@ -641,7 +653,11 @@ class Acode {
 															/* webpackChunkName: "purchaseHandler" */ "handlers/purchase"
 														);
 														iap.setPurchaseUpdatedListener(
-															...purchaseListener(onpurchase, onerror),
+															...purchaseListener(
+																onpurchase,
+																onerror,
+																product.productId,
+															),
 														);
 														return helpers.promisify(
 															iap.purchase,
@@ -703,7 +719,7 @@ class Acode {
 
 	[onPluginLoadCallback](pluginId) {
 		if (this.#pluginWatchers[pluginId]) {
-			this.#pluginWatchers[pluginId].resolve();
+			this.#pluginWatchers[pluginId].resolve(true);
 			delete this.#pluginWatchers[pluginId];
 		}
 	}
@@ -861,14 +877,18 @@ class Acode {
 				const { default: formatterSettings } = await import(
 					/* webpackChunkName: "formatterSettings" */ "settings/formatterSettings"
 				);
-				formatterSettings(modeName);
-				this.#afterSelectFormatter(modeName);
+				const page = formatterSettings(modeName);
+				this.#afterSelectFormatter(modeName, file, page);
 			} else {
 				toast(strings["please select a formatter"]);
 			}
 			return false;
 		}
 
+		return this.#runFormatter(formatter);
+	}
+
+	async #runFormatter(formatter) {
 		try {
 			await formatter.format();
 			return true;
@@ -878,15 +898,18 @@ class Acode {
 		}
 	}
 
-	#afterSelectFormatter(name) {
-		appSettings.on("update:formatter", format);
+	#afterSelectFormatter(name, file, page) {
+		const format = () => {
+			stopListening();
+			if (editorManager.activeFile !== file) return;
+			const selectedId = appSettings.value.formatter[name];
+			const formatter = this.#formatter.find(({ id }) => id === selectedId);
+			if (formatter) this.#runFormatter(formatter);
+		};
+		const stopListening = () => appSettings.off("update:formatter", format);
 
-		function format() {
-			appSettings.off("update:formatter", format);
-			const id = appSettings.value.formatter[name];
-			const formatter = this.#formatter.find(({ id: _id }) => _id === id);
-			formatter?.format();
-		}
+		appSettings.on("update:formatter", format);
+		page.onClose(stopListening);
 	}
 
 	fsOperation(file) {
@@ -938,11 +961,13 @@ class Acode {
 	 * @param {string} className - The class name for the icon (used as .icon.className)
 	 * @param {string} src - URL or data URI of the icon image
 	 * @param {object} [options] - Optional settings
-	 * @param {boolean} [options.monochrome=false] - If true, icon will use currentColor and adapt to theme
+	 * @param {boolean} [options.monochrome] - If true, icon will use currentColor and adapt to theme.
+	 * If false, the sidebar also keeps the original image instead of turning it into a theme-coloured mask.
 	 */
 	addIcon(className, src, options = {}) {
 		let style = document.head.get(`style[icon="${className}"]`);
 		if (!style) {
+			const url = toCssUrl(src);
 			let css;
 			if (options.monochrome) {
 				// Monochrome icons: use mask-image (on ::before) for currentColor/theme support
@@ -953,14 +978,15 @@ class Acode {
 					width: 24px;
 					height: 24px;
 					vertical-align: middle;
-					-webkit-mask: url(${src}) no-repeat center / contain;
-					mask: url(${src}) no-repeat center / contain;
+					-webkit-mask: ${url} no-repeat center / contain;
+					mask: ${url} no-repeat center / contain;
 					background-color: currentColor;
 				}`;
 			} else {
 				// Default: preserve original icon colors
 				css = `.icon.${className}{
-					background: url(${src}) no-repeat center / 24px;
+					background: ${url} no-repeat center / 24px;
+					${options.monochrome === false ? "--sidebar-icon: original;" : ""}
 				}`;
 			}
 			style = <style icon={className}>{css}</style>;
@@ -978,9 +1004,8 @@ class Acode {
 		return confirmation;
 	}
 
-	async select(title, options, config) {
-		const response = await select(title, options, config);
-		return response;
+	select(title, options, config) {
+		return pluginSelect(title, options, config);
 	}
 
 	async multiPrompt(title, inputs, help) {
@@ -1105,3 +1130,15 @@ class Acode {
 
 const acode = new Acode();
 export default acode;
+
+/**
+ * Plugins rely on a dismissed select never settling (unless they opt into
+ * rejection), so only forward an actual choice.
+ */
+function pluginSelect(title, items, options) {
+	return new Promise((resolve, reject) => {
+		select(title, items, options).then((value) => {
+			if (value !== undefined) resolve(value);
+		}, reject);
+	});
+}

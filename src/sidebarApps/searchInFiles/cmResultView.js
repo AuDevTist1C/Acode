@@ -7,6 +7,9 @@ import {
 } from "@codemirror/view";
 import appSettings from "lib/settings";
 import helpers from "utils/helpers";
+import renderAhead from "./renderAhead";
+
+const NO_GROUPS = { decos: Decoration.none, lastHeader: 0, files: new Map() };
 
 /**
  * CodeMirror view to render search results
@@ -16,22 +19,46 @@ import helpers from "utils/helpers";
  * @param {(lineIndex:number)=>void} opts.onLineClick
  * @param {()=>string[]} opts.getWords - returns list of words to highlight
  * @param {(lineIndex:number)=>object} opts.getFileInfo - file metadata for a result row
+ * @param {()=>void} [opts.onViewportChange] - called after the visible rows change
  */
 export function createSearchResultView(
 	container,
-	{ onLineClick, getWords, getFileInfo, getRegex },
+	{ onLineClick, getWords, getFileInfo, getRegex, onViewportChange },
 ) {
 	let view;
 	let isGhostText = false;
 
 	// Effect and field to maintain collapsed headers (by line number)
 	const toggleFold = StateEffect.define();
+	const refreshHeaders = StateEffect.define();
 	const foldState = StateField.define({
 		create() {
 			return new Set();
 		},
 		update(value, tr) {
 			let next = value;
+			if (tr.docChanged) {
+				if (tr.startState.doc.length === 0 || tr.state.doc.length === 0) {
+					next = new Set();
+				} else {
+					const changedRanges = [];
+					tr.changes.iterChangedRanges((fromA, toA) => {
+						changedRanges.push({ fromA, toA });
+					});
+					const mapped = new Set();
+					for (const ln of next) {
+						if (ln < 0 || ln >= tr.startState.doc.lines) continue;
+						const oldFrom = tr.startState.doc.line(ln + 1).from;
+						const insideChangedRange = changedRanges.some(
+							({ fromA, toA }) => oldFrom >= fromA && oldFrom < toA,
+						);
+						if (insideChangedRange) continue;
+						const newPos = tr.changes.mapPos(oldFrom, 1);
+						mapped.add(tr.state.doc.lineAt(newPos).number - 1);
+					}
+					next = mapped;
+				}
+			}
 			for (const e of tr.effects) {
 				if (e.is(toggleFold)) {
 					if (next === value) next = new Set(value);
@@ -40,32 +67,28 @@ export function createSearchResultView(
 					else next.add(ln);
 				}
 			}
-			// Reset folds on full document reset
-			if (tr.docChanged && tr.startState.doc.length === 0) return new Set();
 			return next;
 		},
 	});
 
-	function eachGroup(doc, fn) {
+	function eachGroup(doc, firstLine, fn) {
 		// Groups start at lines not beginning with a tab
-		const total = doc.lines;
-		let start = 1;
-		while (start <= total) {
-			const header = doc.line(start);
-			// If header starts with tab, advance until a non-tab header
-			if (header.text.startsWith("\t")) {
-				start++;
-				continue;
+		let group = null;
+		let number = firstLine;
+		let from = doc.line(firstLine).from;
+		for (const text of doc.iterLines(firstLine)) {
+			const to = from + text.length;
+			if (!text.startsWith("\t")) {
+				if (group) fn(group);
+				group = { start: number, from, headerTo: to, end: number, to };
+			} else if (group) {
+				group.end = number;
+				group.to = to;
 			}
-			let end = start;
-			for (let i = start + 1; i <= total; i++) {
-				const line = doc.line(i);
-				if (!line.text.startsWith("\t")) break;
-				end = i;
-			}
-			fn({ start, end });
-			start = end + 1;
+			number++;
+			from = to + 1;
 		}
+		if (group) fn(group);
 	}
 
 	class ChevronWidget extends WidgetType {
@@ -145,88 +168,119 @@ export function createSearchResultView(
 		}
 	}
 
-	function buildGroupDecos(state) {
-		const doc = state.doc;
-		const folded = state.field(foldState, false) || new Set();
-		if (isGhostText || doc.length === 0 || doc.lines === 0)
-			return Decoration.none;
+	function buildGroups(state) {
+		if (isGhostText || state.doc.length === 0) return NO_GROUPS;
+		const files = new Map();
+		const { ranges, lastHeader } = buildGroupRanges(state, 1, files);
+		return { decos: Decoration.set(ranges, true), lastHeader, files };
+	}
 
-		const builder = [];
+	/**
+	 * Results stream in at the end, so only the last group and the new ones are
+	 * rebuilt. Returns null when earlier groups are affected too.
+	 */
+	function appendGroups(groups, tr) {
+		const oldDoc = tr.startState.doc;
+		if (isGhostText || !groups.lastHeader) return null;
+		if (tr.changes.touchesRange(0, oldDoc.length - 1)) return null;
+
+		const { lastHeader, files } = groups;
+		const from = oldDoc.line(lastHeader).from;
+		const added = buildGroupRanges(tr.state, lastHeader, files, true);
+		if (!added) return null;
+		return {
+			decos: groups.decos.update({
+				filterFrom: from,
+				filter: (position) => position < from,
+				add: added.ranges,
+				sort: true,
+			}),
+			lastHeader: added.lastHeader,
+			files,
+		};
+	}
+
+	function buildGroupRanges(state, firstLine, files, isAppend = false) {
+		const { doc } = state;
+		const folded = state.field(foldState, false) || new Set();
+		const ranges = [];
+		let lastHeader = 0;
+		let hasRepeatedFile = false;
 		// Build header chevrons and collapses per group
-		eachGroup(doc, ({ start, end }) => {
-			const header = doc.line(start);
+		eachGroup(doc, firstLine, ({ start, end, from, headerTo, to }) => {
+			lastHeader = start;
 			const key = start - 1;
 			const collapsed = folded.has(key); // zero-based line index
 			// Header line class and chevron widget
-			builder.push(
-				Decoration.line({ class: "cm-fileName" }).range(header.from),
-			);
+			ranges.push(Decoration.line({ class: "cm-fileName" }).range(from));
 			// File icon
 			const fileInfo = getFileInfo?.(key) || {};
+			// A file split across groups shows its total on every header.
+			const isKnownGroup = isAppend && start === firstLine;
+			const groupCount = (files.get(fileInfo) || 0) + (isKnownGroup ? 0 : 1);
+			if (groupCount > 1) hasRepeatedFile = true;
+			files.set(fileInfo, groupCount);
 			const fname =
 				typeof fileInfo === "string" ? fileInfo : fileInfo.name || "";
 			const iconClass = helpers.getIconForFile(fname);
-			builder.push(
+			ranges.push(
 				Decoration.widget({
 					widget: new FileIconWidget(iconClass, fname),
 					side: -1,
-				}).range(header.from),
+				}).range(from),
 			);
 			// Count badge on right
 			const count =
 				typeof fileInfo === "object" && Number.isFinite(fileInfo.count)
 					? fileInfo.count
 					: Math.max(0, end - start);
-			builder.push(
+			ranges.push(
 				Decoration.widget({ widget: new CountWidget(count), side: 1 }).range(
-					header.to,
+					headerTo,
 				),
 			);
-			builder.push(
+			ranges.push(
 				Decoration.widget({
 					widget: new ChevronWidget(collapsed),
 					side: 1,
-				}).range(header.to),
+				}).range(headerTo),
 			);
 
 			if (collapsed && end > start) {
 				// Hide content lines and show a summary placeholder
-				const first = doc.line(start + 1);
-				const last = doc.line(end);
-				builder.push(
-					Decoration.replace({ block: true }).range(first.from, last.to),
-				);
-				const count2 = count;
-				builder.push(
+				const contentFrom = headerTo + 1;
+				ranges.push(Decoration.replace({ block: true }).range(contentFrom, to));
+				ranges.push(
 					Decoration.widget({
-						widget: new SummaryWidget(
-							`${count2} result${count2 > 1 ? "s" : ""}`,
-						),
+						widget: new SummaryWidget(`${count} result${count > 1 ? "s" : ""}`),
 						side: 1,
 						block: true,
-					}).range(first.from),
+					}).range(contentFrom),
 				);
 			}
 		});
 
-		return Decoration.set(builder, true);
+		return isAppend && hasRepeatedFile ? null : { ranges, lastHeader };
 	}
 
 	const groupDecoField = StateField.define({
 		create(state) {
-			return buildGroupDecos(state);
+			return buildGroups(state);
 		},
-		update(decos, tr) {
-			if (
-				tr.docChanged ||
-				tr.startState.field(foldState, false) !==
-					tr.state.field(foldState, false)
-			) {
-				return buildGroupDecos(tr.state);
+		update(groups, tr) {
+			if (tr.docChanged) {
+				return appendGroups(groups, tr) || buildGroups(tr.state);
 			}
-			return decos.map(tr.changes);
+			if (
+				tr.startState.field(foldState, false) !==
+					tr.state.field(foldState, false) ||
+				tr.effects.some((effect) => effect.is(refreshHeaders))
+			) {
+				return buildGroups(tr.state);
+			}
+			return groups;
 		},
-		provide: (f) => EditorView.decorations.from(f),
+		provide: (f) => EditorView.decorations.from(f, (groups) => groups.decos),
 	});
 
 	const decorationsPlugin = ViewPlugin.fromClass(
@@ -384,10 +438,14 @@ export function createSearchResultView(
 			foldState,
 			groupDecoField,
 			decorationsPlugin,
+			EditorView.updateListener.of((update) => {
+				if (update.viewportChanged) onViewportChange?.();
+			}),
 		],
 	});
 
 	view = new EditorView({ state, parent: container });
+	renderAhead(view);
 
 	return {
 		setValue(text) {
@@ -398,7 +456,62 @@ export function createSearchResultView(
 		},
 		insert(text) {
 			if (!text) return;
-			view.dispatch({ changes: { from: view.state.doc.length, insert: text } });
+			view.dispatch({
+				changes: { from: view.state.doc.length, insert: text },
+				// CodeMirror follows the end of the document when scrolled to it,
+				// which would load every remaining result one batch after another.
+				effects: isScrolledToEnd(view.scrollDOM) ? view.scrollSnapshot() : [],
+			});
+		},
+		refreshHeaders() {
+			view.dispatch({ effects: refreshHeaders.of(null) });
+		},
+		replaceLines(startLine, endLine, text = "") {
+			const doc = view.state.doc;
+			if (isGhostText) {
+				this.setValue(text);
+				return;
+			}
+
+			const safeStart = Math.max(0, Math.min(startLine, doc.lines));
+			const safeEnd = Math.max(safeStart, Math.min(endLine, doc.lines));
+			let from = 0;
+			let to = doc.length;
+			let insert = text || "";
+
+			if (doc.length === 0) {
+				from = 0;
+				to = 0;
+			} else if (!insert && safeStart < safeEnd) {
+				if (safeStart === 0 && safeEnd === doc.lines) {
+					from = 0;
+					to = doc.length;
+				} else if (safeStart === 0) {
+					from = 0;
+					to = doc.line(safeEnd + 1).from;
+				} else {
+					from = doc.line(safeStart).to;
+					to = doc.line(safeEnd).to;
+				}
+			} else if (safeStart === safeEnd) {
+				if (!insert) return;
+				if (safeStart === doc.lines) {
+					from = doc.length;
+					to = doc.length;
+					insert = `\n${insert}`;
+				} else {
+					from = doc.line(safeStart + 1).from;
+					to = from;
+					insert = `${insert}\n`;
+				}
+			} else {
+				from = doc.line(safeStart + 1).from;
+				to = doc.line(safeEnd).to;
+			}
+
+			view.dispatch({
+				changes: { from, to, insert },
+			});
 		},
 		setGhostText(text) {
 			isGhostText = true;
@@ -422,8 +535,16 @@ export function createSearchResultView(
 			scroller.scrollTop = top;
 			scroller.scrollLeft = left;
 		},
+		get linesBelowViewport() {
+			const { doc } = view.state;
+			return doc.lines - doc.lineAt(view.viewport.to).number;
+		},
 		get view() {
 			return view;
 		},
 	};
+}
+
+function isScrolledToEnd({ scrollTop, scrollHeight, clientHeight }) {
+	return scrollTop > 1 && scrollHeight - clientHeight - scrollTop < 5;
 }

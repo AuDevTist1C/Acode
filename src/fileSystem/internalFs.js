@@ -1,8 +1,8 @@
 import fsOperation from "fileSystem";
-import ajax from "lib/ajax";
 import { decode, encode } from "utils/encodings";
 import helpers from "utils/helpers";
 import Url from "utils/Url";
+import readInternalUrl from "./readInternalUrl";
 
 const internalFs = {
 	/**
@@ -12,7 +12,7 @@ const internalFs = {
 	 */
 	listDir(url) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, url);
 			window.resolveLocalFileSystemURL(url, success, reject);
 
 			function success(fs) {
@@ -40,25 +40,30 @@ const internalFs = {
 		const dirname = Url.dirname(filename);
 
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, filename);
+			if (!create) {
+				window.resolveLocalFileSystemURL(filename, write, reject);
+				return;
+			}
 			window.resolveLocalFileSystemURL(
 				dirname,
 				(entry) => {
-					entry.getFile(
-						name,
-						{ create, exclusive },
-						(fileEntry) => {
-							fileEntry.createWriter((file) => {
-								file.onwriteend = (res) => resolve(filename);
-								file.onerror = (err) => reject(err.target.error);
-								file.write(data);
-							});
-						},
-						reject,
-					);
+					entry.getFile(name, { create, exclusive }, write, reject);
 				},
 				reject,
 			);
+
+			function write(fileEntry) {
+				if (fileEntry.isDirectory) {
+					reject({ code: 11 });
+					return;
+				}
+				fileEntry.createWriter((file) => {
+					file.onwriteend = () => resolve(filename);
+					file.onerror = (err) => reject(err.target.error);
+					file.write(data);
+				}, reject);
+			}
 		});
 	},
 
@@ -69,7 +74,7 @@ const internalFs = {
 	 */
 	delete(filename) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, filename);
 			window.resolveLocalFileSystemURL(
 				filename,
 				(entry) => {
@@ -90,32 +95,34 @@ const internalFs = {
 	 * @param {string} encoding
 	 * @returns {Promise}
 	 */
-	readFile(filename) {
+	async readFile(filename) {
+		// Skips the native resolve round trip when the WebView URL is known.
+		const internalUrl = globalThis.Bridge?.file?.toInternalURL?.(filename);
+		if (internalUrl) {
+			const data = await readInternalUrl(internalUrl);
+			if (data) return { data };
+		}
+
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, filename);
 			window.resolveLocalFileSystemURL(
 				filename,
 				(fileEntry) => {
 					(async () => {
-						const url = fileEntry.toInternalURL();
-						try {
-							const data = await ajax({
-								url: url,
-								responseType: "arraybuffer",
-							});
-
+						const data = await readInternalUrl(fileEntry.toInternalURL());
+						if (data) {
 							resolve({ data });
-						} catch (error) {
-							fileEntry.file((file) => {
-								const fileReader = new FileReader();
-								fileReader.onerror = reject;
-								fileReader.readAsArrayBuffer(file);
-								fileReader.onloadend = () => {
-									resolve({ data: fileReader.result });
-								};
-							}, reject);
+							return;
 						}
-					})();
+						fileEntry.file((file) => {
+							const fileReader = new FileReader();
+							fileReader.onerror = reject;
+							fileReader.readAsArrayBuffer(file);
+							fileReader.onloadend = () => {
+								resolve({ data: fileReader.result });
+							};
+						}, reject);
+					})().catch(reject);
 				},
 				reject,
 			);
@@ -130,7 +137,7 @@ const internalFs = {
 	 */
 	renameFile(url, newname) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, url);
 			window.resolveLocalFileSystemURL(
 				url,
 				(fs) => {
@@ -159,7 +166,7 @@ const internalFs = {
 	 */
 	createDir(path, dirname) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, path);
 			window.resolveLocalFileSystemURL(
 				path,
 				(fs) => {
@@ -207,7 +214,7 @@ const internalFs = {
 	 */
 	moveOrCopy(action, src, dest) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, src);
 			this.verify(src, dest)
 				.then((res) => {
 					const { src, dest } = res;
@@ -230,7 +237,7 @@ const internalFs = {
 	 */
 	stats(filename) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, filename);
 			window.resolveLocalFileSystemURL(
 				filename,
 				(entry) => {
@@ -266,7 +273,7 @@ const internalFs = {
 	 */
 	verify(src, dest) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, src);
 			window.resolveLocalFileSystemURL(
 				src,
 				(srcEntry) => {
@@ -306,7 +313,7 @@ const internalFs = {
 	 */
 	exists(url) {
 		return new Promise((resolve, reject) => {
-			reject = setMessage(reject);
+			reject = setMessage(reject, url);
 			window.resolveLocalFileSystemURL(
 				url,
 				(entry) => {
@@ -333,11 +340,12 @@ const internalFs = {
 	getErrorMessage,
 };
 
-function setMessage(reject) {
+function setMessage(reject, url) {
 	return function (err) {
 		if (err.code) {
 			const message = getErrorMessage(err.code);
 			err.message = message;
+			err.url = url;
 			return reject(err);
 		}
 		reject(err);

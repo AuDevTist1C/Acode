@@ -26,12 +26,12 @@ export default class Hex {
 	 */
 	static fromRgb(rgb) {
 		const { r, g, b, a } = rgb;
-		return new Hex(r, g, b, a * 255);
+		return new Hex(r, g, b, Math.round(a * 255));
 	}
 
 	/**
 	 * Gets the color as a string
-	 * @param {boolean} alpha Whether to include alpha
+	 * @param {boolean} [alpha] Whether to include alpha
 	 */
 	toString(alpha) {
 		let r = this.r.toString(16);

@@ -7,25 +7,29 @@ import {
 	bannerVisibilityController,
 } from "./bannerVisibilityController.mjs";
 import config from "./config";
+import createInterstitialController from "./interstitialController";
 
 export { BANNER_SUPPRESSION_REASON };
 
-export let adUnitIdBanner = "ca-app-pub-5911839694379275/9157899592"; // Production
-export let adUnitIdInterstitial = "ca-app-pub-5911839694379275/9570937608"; // Production
-export let adUnitIdRewarded = "ca-app-pub-5911839694379275/1633667633"; // Production
+export const adUnitIdBanner = ADMOB_BANNER_ID;
+export const adUnitIdInterstitial = ADMOB_INTERSTITIAL_ID;
+export const adUnitIdRewarded = ADMOB_REWARDED_ID;
 export let initialized = false;
 
-/** @type {import("plugins/admob/src/www").BannerAd} */
+/** @type {import("native/admob").BannerAd} */
 export let bannerAd = null;
-/** @type {import("plugins/admob/src/www").InterstitialAd} */
-export let interstitialAd = null;
+/** @type {import("native/admob").InterstitialAd} */
+let interstitialAd = null;
+let interstitialController = null;
 let consentCoordinator = null;
+let nextAutomaticRetry = 0;
 
 export default async function startAd() {
 	if (!canUseAdmob()) {
 		if (
 			!config.HAS_PRO &&
 			typeof admob !== "undefined" &&
+			IS_ANDROID &&
 			window.ANDROID_SDK_INT < 29
 		) {
 			console.warn("AdMob not supported on this Android version, skipping ads");
@@ -73,30 +77,41 @@ function canUseAdmob() {
 	return (
 		!config.HAS_PRO &&
 		typeof admob !== "undefined" &&
-		window.ANDROID_SDK_INT >= 29
+		(IS_IOS || window.ANDROID_SDK_INT >= 29)
 	);
 }
 
 function getConsentCoordinator() {
-	consentCoordinator ??= new AdConsentCoordinator({
-		privacy: admob.privacy,
-		initializeAds,
-		onError: (error) =>
-			console.warn("Unable to refresh AdMob consent information:", error),
-	});
+	if (!consentCoordinator) {
+		consentCoordinator = new AdConsentCoordinator({
+			privacy: admob.privacy,
+			initializeAds,
+			onError: (error) =>
+				console.warn("Unable to refresh AdMob consent information:", error),
+		});
+		document.addEventListener("resume", recoverAds);
+		window.addEventListener("online", recoverAds);
+	}
 	return consentCoordinator;
+}
+
+function recoverAds() {
+	if (
+		!canUseAdmob() ||
+		(initialized && hasRewardedPass()) ||
+		document.hidden ||
+		navigator.onLine === false ||
+		getPrivacyState().consentStatus === "required" ||
+		Date.now() < nextAutomaticRetry
+	)
+		return;
+	nextAutomaticRetry = Date.now() + 30_000;
+	if (initialized) interstitialController.preload();
+	else void startAd();
 }
 
 async function initializeAds() {
 	if (initialized) return;
-
-	if (BuildInfo.buildType === "debug") {
-		console.info("!!! Using test ads");
-		adUnitIdBanner = "ca-app-pub-3940256099942544/6300978111";
-		adUnitIdInterstitial = "ca-app-pub-3940256099942544/1033173712";
-		adUnitIdRewarded = "ca-app-pub-3940256099942544/5224354917";
-	}
-
 	await admob.start();
 
 	const currentHour = new Date().getHours();
@@ -115,14 +130,8 @@ async function initializeAds() {
 		adUnitId: adUnitIdInterstitial,
 	});
 
-	interstitial.load().catch((error) => {
-		console.warn("Failed to preload interstitial ad:", error);
-	});
-	interstitial.on("dismiss", () => {
-		interstitial.load().catch((error) => {
-			console.warn("Failed to reload interstitial ad:", error);
-		});
-	});
+	interstitialController = createInterstitialController(interstitial);
+	interstitialController.preload();
 
 	bannerAd = banner;
 	interstitialAd = interstitial;
@@ -133,13 +142,43 @@ async function initializeAds() {
 	initialized = true;
 }
 
+export async function isInterstitialReady() {
+	return Boolean(await interstitialController?.isReady());
+}
+
+export async function loadInterstitial() {
+	await interstitialController?.load();
+}
+
+/** Shows the interstitial, or starts loading one for the next ad break. */
+export async function showInterstitial() {
+	if (!interstitialController) return false;
+	try {
+		if (await interstitialController.isReady()) {
+			return (await interstitialAd.show()) !== false;
+		}
+	} catch (error) {
+		console.warn("Failed to show interstitial ad:", error);
+	}
+	interstitialController.preload();
+	return false;
+}
+
 /**
  * Adds or removes one independent reason for hiding banner ads.
  * @param {string} reason
  * @param {boolean} suppressed
  */
 export function setBannerSuppressed(reason, suppressed) {
+	const hadRewardedPass = hasRewardedPass();
 	bannerVisibilityController.setSuppressed(reason, suppressed);
+	if (initialized && hadRewardedPass && !hasRewardedPass()) recoverAds();
+}
+
+function hasRewardedPass() {
+	return bannerVisibilityController.isSuppressed(
+		BANNER_SUPPRESSION_REASON.REWARDED_PASS,
+	);
 }
 
 /**

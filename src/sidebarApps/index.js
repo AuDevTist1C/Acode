@@ -1,5 +1,6 @@
 import appSettings from "lib/settings";
 import Sponsors from "pages/sponsors";
+import iconNormalizer from "./iconNormalizer";
 import SidebarApp from "./sidebarApp";
 
 const SIDEBAR_APPS_LAST_SECTION = "sidebarAppsLastSection";
@@ -86,10 +87,16 @@ function init($el) {
  * Loads all sidebar apps.
  */
 async function loadApps() {
-	add(...(await import("./files")).default);
-	add(...(await import("./searchInFiles")).default);
-	add(...(await import("./extensions")).default);
-	add(...(await import("./notification")).default);
+	// Fetch the app chunks in parallel but add them in their original order.
+	const appModules = [
+		import("./files"),
+		import("./searchInFiles"),
+		import("./extensions"),
+		import("./notification"),
+	];
+	for (const appModule of appModules) {
+		add(...(await appModule).default);
+	}
 	setSponsorSidebarAppVisibility(appSettings.value.showSponsorSidebarApp);
 }
 
@@ -111,10 +118,12 @@ function setSponsorSidebarAppVisibility(visible) {
 		);
 		// Keep it out of the app list so it isn't tapped by mistake (#2866)
 		$apps.after($sponsorIcon);
+		iconNormalizer.watch($sponsorIcon);
 		return;
 	}
 
 	if ($sponsorIcon) {
+		iconNormalizer.unwatch($sponsorIcon);
 		$sponsorIcon.remove();
 		$sponsorIcon = null;
 	}

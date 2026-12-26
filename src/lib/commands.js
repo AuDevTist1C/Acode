@@ -2,12 +2,18 @@ import fsOperation from "fileSystem";
 import { selectAll } from "@codemirror/commands";
 import { focusEditorIfEditable } from "cm/editorReadOnly";
 import Sidebar from "components/sidebar";
+import { loadTerminalManager } from "components/terminal/loader";
 import confirm from "dialogs/confirm";
 import loader from "dialogs/loader";
 import prompt from "dialogs/prompt";
 import select from "dialogs/select";
 import actions from "handlers/quickTools";
 import recents from "lib/recents";
+// Loading these on demand leaves nothing focused after a quicktools shortcut, so
+// iOS starts hiding the keyboard and the palette closes as soon as it opens.
+import changeMode from "palettes/changeMode";
+import commandPalette from "palettes/commandPalette";
+import findFile from "palettes/findFile";
 import { getColorRange } from "utils/color/regex";
 import helpers from "utils/helpers";
 import Url from "utils/Url";
@@ -17,7 +23,8 @@ import EditorFile, { AUTO_SAVE } from "./editorFile";
 import { loadFileBrowser } from "./lazyImports";
 import openFile from "./openFile";
 import openFolder from "./openFolder";
-import run from "./run";
+import platform from "./platform";
+import runLazily from "./runLazily";
 import saveState, { deferSaveState } from "./saveState";
 import appSettings from "./settings";
 import showFileInfo from "./showFileInfo";
@@ -128,7 +135,7 @@ async function closeTabs(files, options = {}) {
 			["close", closeLabel],
 			["cancel", strings["cancel"]],
 		]);
-		if (option === "cancel") return false;
+		if (!option || option === "cancel") return false;
 
 		if (option === "save") {
 			const doSave = await confirm(strings["warning"], saveWarning);
@@ -261,7 +268,7 @@ async function removeFiles(files) {
 	);
 }
 
-export default {
+const commands = {
 	async "run-tests"() {
 		const { runAllTests } = await import(
 			/* webpackChunkName: "tester" */ "test/tester"
@@ -381,16 +388,13 @@ export default {
 		resolveReferenceFile(referenceFile)?.togglePinned?.();
 	},
 	console() {
-		run(true, "inapp");
+		void runLazily(true, "inapp");
 	},
 	"check-files"() {
 		if (!appSettings.value.checkFiles) return;
 		checkFiles();
 	},
-	async "command-palette"() {
-		const { default: commandPalette } = await import(
-			/* webpackChunkName: "commandPalette" */ "palettes/commandPalette"
-		);
+	"command-palette"() {
 		commandPalette();
 	},
 	"disable-fullscreen"() {
@@ -415,10 +419,7 @@ export default {
 		if (!activeFile?.uri) return;
 		activeFile.editWith?.();
 	},
-	async "find-file"() {
-		const { default: findFile } = await import(
-			/* webpackChunkName: "findFile" */ "palettes/findFile"
-		);
+	"find-file"() {
 		findFile();
 	},
 	async files() {
@@ -561,6 +562,7 @@ export default {
 	},
 	recent() {
 		recents.select().then((res) => {
+			if (!res) return;
 			const { type } = res;
 			if (helpers.isFile(type)) {
 				openFile(res.val, {
@@ -584,7 +586,7 @@ export default {
 	},
 	async "open-inapp-browser"(url) {
 		const { default: browser } = await import(
-			/* webpackChunkName: "browserPlugin" */ "plugins/browser"
+			/* webpackChunkName: "browserPlugin" */ "native/browser"
 		);
 		browser.open(url);
 	},
@@ -683,10 +685,7 @@ export default {
 			helpers.error(error);
 		}
 	},
-	async syntax() {
-		const { default: changeMode } = await import(
-			/* webpackChunkName: "changeMode" */ "palettes/changeMode"
-		);
+	syntax() {
 		changeMode();
 	},
 	async "change-app-theme"() {
@@ -701,6 +700,10 @@ export default {
 		);
 		changeTheme("editor");
 	},
+	async "reload-settings"() {
+		const { default: reloadSettings } = await import("./reloadSettings");
+		await reloadSettings();
+	},
 	"toggle-fullscreen"() {
 		app.classList.toggle("fullscreen-mode");
 		this["resize-editor"]();
@@ -714,9 +717,9 @@ export default {
 	"toggle-editmenu"() {
 		tag.get("[action=toggle-edit-menu")?.click();
 	},
-	async "insert-color"() {
-		const { editor } = editorManager;
-		const range = getColorRange();
+	async "insert-color"(view) {
+		const editor = view || editorManager.editor;
+		const range = getColorRange(editor.state);
 		let defaultColor = "";
 
 		if (range) {
@@ -811,11 +814,11 @@ export default {
 		}
 	},
 	async format(selectIfNull) {
-		const { editor } = editorManager;
+		const { editor, activeFile } = editorManager;
 		const pos = editor.getCursorPosition();
 
 		const didFormat = await acode.format(selectIfNull);
-		if (didFormat) {
+		if (didFormat && editorManager.activeFile === activeFile) {
 			// Restore cursor position after formatting (pos.row is now 1-based)
 			editor.gotoLine(pos.row, pos.column);
 		}
@@ -825,7 +828,7 @@ export default {
 		const eol = await select(strings["new line mode"], ["unix", "windows"], {
 			default: editorManager.activeFile.eol,
 		});
-		editorManager.activeFile.eol = eol;
+		if (eol) editorManager.activeFile.eol = eol;
 	},
 	"open-log-file"() {
 		openFile(Url.join(DATA_STORAGE, config.LOG_FILE_NAME));
@@ -872,11 +875,11 @@ App Info:
 		Version Code: ${appInfo?.versionCode || "N/A"}
 
 Device Info:
-		Android Version: ${device?.version || "N/A"}
+		${platform.isIOS ? "iOS" : "Android"} Version: ${device?.version || "N/A"}
 		Manufacturer: ${device?.manufacturer || "N/A"}
 		Model: ${device?.model || "N/A"}
 		Platform: ${device?.platform || "N/A"}
-		Cordova Version: ${device?.cordova || "N/A"}
+		Bridge Version: ${device?.runtimeVersion || "N/A"}
 
 Screen Info:
 		Width: ${screen?.width || "N/A"}
@@ -889,8 +892,8 @@ Additional Info:
 `;
 
 				// Copy the info to clipboard
-				if (cordova.plugins.clipboard) {
-					cordova.plugins.clipboard.copy(info);
+				if (Bridge.clipboard) {
+					Bridge.clipboard.copy(info);
 				}
 			})
 			.catch((error) => {
@@ -900,9 +903,7 @@ Additional Info:
 	},
 	async "new-terminal"() {
 		try {
-			const { TerminalManager } = await import(
-				/* webpackChunkName: "terminal" */ "components/terminal"
-			);
+			const TerminalManager = await loadTerminalManager();
 			await TerminalManager.createServerTerminal();
 		} catch (error) {
 			console.error("Failed to create terminal:", error);
@@ -934,3 +935,14 @@ Additional Info:
 		showLspInfoDialog();
 	},
 };
+
+if (!platform.localExecution) {
+	delete commands["new-terminal"];
+	delete commands["running-processes"];
+}
+if (!platform.appExit) delete commands.exit;
+if (!platform.androidIntents) {
+	delete commands["edit-with"];
+	delete commands["pin-file-shortcut"];
+}
+export default commands;

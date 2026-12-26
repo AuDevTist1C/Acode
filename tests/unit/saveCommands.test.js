@@ -1,7 +1,8 @@
 import { expect, it, vi } from "vitest";
+import platform from "../../src/lib/platform";
 import { loadSourceModule } from "../helpers/loadSourceModule";
 
-function setup(files) {
+function setup(files, capabilities = platform) {
 	const manager = {
 		files,
 		activeFile: files[0],
@@ -10,12 +11,18 @@ function setup(files) {
 	const toast = vi.fn(),
 		error = vi.fn();
 	const progress = { setMessage: vi.fn(), destroy: vi.fn() };
+	const palettes = {
+		"palettes/changeMode": vi.fn(),
+		"palettes/commandPalette": vi.fn(),
+		"palettes/findFile": vi.fn(),
+	};
 	const dependencies = Object.fromEntries(
 		[
 			"fileSystem",
 			"@codemirror/commands",
 			"cm/editorReadOnly",
 			"components/sidebar",
+			"components/terminal/loader",
 			"dialogs/prompt",
 			"handlers/quickTools",
 			"lib/recents",
@@ -27,7 +34,7 @@ function setup(files) {
 			"./lazyImports",
 			"./openFile",
 			"./openFolder",
-			"./run",
+			"./runLazily",
 			"./settings",
 			"./showFileInfo",
 		].map((id) => [id, {}]),
@@ -35,7 +42,9 @@ function setup(files) {
 	const module = loadSourceModule(
 		"src/lib/commands.js",
 		{
+			"./platform": capabilities,
 			...dependencies,
+			...palettes,
 			"dialogs/confirm": async () => true,
 			"dialogs/select": async () => "save",
 			"dialogs/loader": { create: () => progress },
@@ -44,7 +53,7 @@ function setup(files) {
 		},
 		{ editorManager: manager, strings: {}, toast },
 	);
-	return { ...module, manager, toast, error, progress };
+	return { ...module, manager, toast, error, progress, palettes };
 }
 function tab(id, type = "docs") {
 	const file = {
@@ -287,4 +296,28 @@ it("saves remote files one at a time after local files and reports the result", 
 	local[0].isUnsaved = true;
 	expect(await f.default["save-all-changes"]()).toBe(false);
 	expect(f.toast).toHaveBeenLastCalledWith("Files not saved: 1");
+});
+
+it.each([
+	false,
+	true,
+])("exposes Android file commands only when supported: %s", (androidIntents) => {
+	const commands = setup([], { ...platform, androidIntents }).default;
+	for (const action of ["edit-with", "pin-file-shortcut"]) {
+		expect(typeof commands[action]).toBe(
+			androidIntents ? "function" : "undefined",
+		);
+	}
+	expect(commands.share).toBeTypeOf("function");
+	expect(commands["open-with"]).toBeTypeOf("function");
+});
+
+it.each([
+	["command-palette", "palettes/commandPalette"],
+	["find-file", "palettes/findFile"],
+	["syntax", "palettes/changeMode"],
+])("opens %s before the keyboard can start hiding", (command, palette) => {
+	const { default: commands, palettes } = setup([]);
+	commands[command]();
+	expect(palettes[palette]).toHaveBeenCalledOnce();
 });

@@ -1,4 +1,5 @@
 import sidebarApps from "sidebarApps";
+import { clickExtendsSelection } from "@acode.app/canvas-view";
 import { indentUnit, language as languageFacet } from "@codemirror/language";
 import { search } from "@codemirror/search";
 import {
@@ -20,14 +21,6 @@ import {
 	lineNumbers,
 	placeholder,
 } from "@codemirror/view";
-import {
-	abbreviationTracker,
-	EmmetKnownSyntax,
-	emmetCompletionSource,
-	emmetConfig,
-	expandAbbreviation,
-	wrapWithAbbreviation,
-} from "@emmetio/codemirror6-plugin";
 import createBaseExtensions from "cm/baseExtensions";
 import {
 	getCanvasBackend,
@@ -57,12 +50,22 @@ import {
 	focusEditorIfEditable,
 	reconfigureEditorReadOnly,
 } from "cm/editorReadOnly";
+import {
+	EmmetSyntax,
+	emmetCompartment,
+	getLoadedEmmet,
+	loadEmmet,
+} from "cm/emmet";
 import { handleLineNumberClick } from "cm/lineNumberSelection";
 import localWordCompletions, {
 	localWordCompletionSource,
 } from "cm/localWordCompletions";
 import lspApi from "cm/lsp/api";
-import lspClientManager, { lspCompletionEnabled } from "cm/lsp/clientManager";
+import {
+	getLoadedLspClient,
+	loadLspClient,
+	setLspOptions,
+} from "cm/lsp/clientLoader";
 import {
 	getLspDiagnostics,
 	LSP_DIAGNOSTICS_EVENT,
@@ -70,6 +73,7 @@ import {
 	lspDiagnosticsUiExtension,
 } from "cm/lsp/diagnostics";
 import { stopManagedServer } from "cm/lsp/serverLauncher";
+import serverRegistry from "cm/lsp/serverRegistry";
 import createMainEditorExtensions from "cm/mainEditorExtensions";
 // CodeMirror mode management
 import {
@@ -85,7 +89,6 @@ import createTouchSelectionMenu, {
 import "cm/supportedModes";
 import { onProviderRegistered } from "fileSystem";
 import { autocompletion } from "@codemirror/autocomplete";
-import { serverCompletionSource } from "@codemirror/lsp-client";
 import colorView from "cm/colorView";
 import {
 	getAllFolds,
@@ -108,9 +111,10 @@ import tagAutoRename from "cm/tagAutoRename";
 import { getThemeConfig, getThemeExtensions } from "cm/themes";
 import list from "components/collapsableList";
 import quickTools from "components/quickTools";
-import ScrollBar from "components/scrollbar";
+import ScrollBar, { syncScrollbarValue } from "components/scrollbar";
 import SideButton, { sideButtonContainer } from "components/sideButton";
 import keyboardHandler, { keydownState } from "handlers/keyboard";
+import scrollTabListOnWheel from "handlers/tabListWheel";
 import { animate } from "motion";
 import config from "./config";
 import EditorFile, { AUTO_SAVE } from "./editorFile";
@@ -142,8 +146,6 @@ async function EditorManager($header, $body) {
 	let isScrolling = false;
 	let fileRemovalBatchDepth = 0;
 	let fileListSyncPending = false;
-	let lastScrollTop = 0;
-	let lastScrollLeft = 0;
 	let suppressCursorRevealUntil = 0;
 	let scrollbarScrollLockUntil = 0;
 	let scrollbarScrollLockTop = null;
@@ -197,6 +199,23 @@ async function EditorManager($header, $body) {
 		docSyncTimers.delete(file);
 	}
 
+	function scheduleAutosave(file) {
+		const { autosave } = appSettings.value;
+		if (!file?.uri || !file.isUnsaved || !autosave) return;
+		const timers = getDocSyncTimers(file);
+		if (timers.autosaveTimeout) clearTimeout(timers.autosaveTimeout);
+		timers.autosaveTimeout = setTimeout(() => {
+			timers.autosaveTimeout = null;
+			file.save(AUTO_SAVE)?.catch?.((error) => {
+				warnRecoverable(
+					`Failed to autosave ${file.filename || file.uri}`,
+					error,
+					`autosave-${file.id}`,
+				);
+			});
+		}, autosave);
+	}
+
 	function isCoarsePointerDevice() {
 		if (typeof window !== "undefined") {
 			try {
@@ -233,6 +252,7 @@ async function EditorManager($header, $body) {
 		"save-file": [],
 		"file-loaded": [],
 		"file-loading-preview": [],
+		"file-load-error": [],
 		"file-content-changed": [],
 		"add-folder": [],
 		"remove-folder": [],
@@ -254,6 +274,7 @@ async function EditorManager($header, $body) {
 	const $globalOpenFileList = (
 		<ul className="open-file-list editor-global-open-file-list"></ul>
 	);
+	$globalOpenFileList.addEventListener("wheel", scrollTabListOnWheel);
 	const globalOpenFileListNative = {
 		append: $globalOpenFileList.append.bind($globalOpenFileList),
 		appendChild: $globalOpenFileList.appendChild.bind($globalOpenFileList),
@@ -388,6 +409,7 @@ async function EditorManager($header, $body) {
 		pane.tabList.__editorPane = pane;
 		pane.content.__editorPane = pane;
 		pane.editorContainer.__editorPane = pane;
+		pane.tabList.addEventListener("wheel", scrollTabListOnWheel);
 		pane.content.append(pane.editorContainer);
 		pane.element.append(pane.tabList, pane.content);
 		function handlePanePointerDown() {
@@ -877,33 +899,38 @@ async function EditorManager($header, $body) {
 		});
 	}
 
-	const shiftClickSelectionExtension = EditorView.domEventHandlers({
-		mousedown(event, view) {
-			if (!event.shiftKey || isShiftClickSelectionEnabled()) return false;
-			if ((event.button ?? 0) !== 0) return false;
+	const shiftClickSelectionExtension = [
+		clickExtendsSelection.of(isShiftSelectionActive),
+		EditorView.domEventHandlers({
+			mousedown(event, view) {
+				if (!event.shiftKey || isShiftClickSelectionEnabled()) return false;
+				if ((event.button ?? 0) !== 0) return false;
 
-			const pos = view.posAtCoords(
-				{ x: event.clientX, y: event.clientY },
-				false,
-			);
-			if (pos == null) return false;
+				const pos = view.posAtCoords(
+					{ x: event.clientX, y: event.clientY },
+					false,
+				);
+				if (pos == null) return false;
 
-			view.dispatch({
-				selection: EditorSelection.cursor(pos),
-				userEvent: "select.pointer",
-			});
-			focusEditorIfEditable(view);
-			event.preventDefault();
-			return true;
-		},
-		click(event) {
-			if (!touchSelectionController?.consumePendingShiftSelectionClick(event)) {
-				return false;
-			}
-			event.preventDefault();
-			return true;
-		},
-	});
+				view.dispatch({
+					selection: EditorSelection.cursor(pos),
+					userEvent: "select.pointer",
+				});
+				focusEditorIfEditable(view);
+				event.preventDefault();
+				return true;
+			},
+			click(event) {
+				if (
+					!touchSelectionController?.consumePendingShiftSelectionClick(event)
+				) {
+					return false;
+				}
+				event.preventDefault();
+				return true;
+			},
+		}),
+	];
 	const multiCursorSelectionExtension = EditorView.clickAddsSelectionRange.of(
 		isMultiCursorSelectionActive,
 	);
@@ -941,6 +968,7 @@ async function EditorManager($header, $body) {
 
 	// Compartment to swap editor theme dynamically
 	const themeCompartment = new Compartment();
+	let emmetRequested = false;
 	// Compartments to control indentation, tab width, and font styling dynamically
 	const indentUnitCompartment = new Compartment();
 	const tabSizeCompartment = new Compartment();
@@ -999,13 +1027,14 @@ async function EditorManager($header, $body) {
 	}
 
 	function getLspCompletionSource(context) {
-		if (!context.state.facet(lspCompletionEnabled)) return null;
-		return serverCompletionSource(context);
+		const lsp = getLoadedLspClient();
+		if (!lsp || !context.state.facet(lsp.lspCompletionEnabled)) return null;
+		return lsp.serverCompletionSource(context);
 	}
 
 	function getEmmetCompletionSource(context) {
 		try {
-			return emmetCompletionSource(context);
+			return getLoadedEmmet()?.emmetCompletionSource(context) ?? null;
 		} catch {
 			return null;
 		}
@@ -1373,32 +1402,63 @@ async function EditorManager($header, $body) {
 		return exts;
 	}
 
-	function createEmmetExtensionSet({
-		syntax,
-		tracker = {},
-		config: emmetOverrides = {},
-	} = {}) {
+	/**
+	 * Emmet sits in a compartment so its package loads only when a file needs
+	 * it, after the editor is visible; the compartment keeps its precedence.
+	 */
+	function createEmmetExtensionSet({ syntax, request = true } = {}) {
 		if (appSettings.value.useEmmet === false) return [];
-		const resolvedSyntax =
-			syntax === undefined ? EmmetKnownSyntax.html : syntax;
+		const resolvedSyntax = syntax === undefined ? EmmetSyntax.html : syntax;
 		if (!resolvedSyntax) return [];
-		const trackerExtension = abbreviationTracker({
-			syntax: resolvedSyntax,
-			...tracker,
-		});
-		const { autocompleteTab = ["markup", "stylesheet"], ...restOverrides } =
-			emmetOverrides || {};
-		const emmetConfigExtension = emmetConfig.of({
-			syntax: resolvedSyntax,
-			autocompleteTab,
-			...restOverrides,
-		});
+		const emmet = getLoadedEmmet();
+		if (!emmet && request) requestEmmet();
 		return [
-			Prec.high(trackerExtension),
-			wrapWithAbbreviation(),
-			keymap.of([{ key: "Mod-e", run: expandAbbreviation }]),
-			emmetConfigExtension,
+			emmetCompartment.of(
+				emmet ? emmet.createEmmetExtensions(resolvedSyntax) : [],
+			),
 		];
+	}
+
+	function requestEmmet() {
+		if (emmetRequested) return;
+		emmetRequested = true;
+		loadEmmet().then(
+			() => {
+				for (const pane of panes) {
+					if (pane.editor) fillEmmetSlot(pane.editor, pane.activeFile);
+				}
+			},
+			() => {
+				emmetRequested = false;
+			},
+		);
+	}
+
+	/**
+	 * Gives a reused file state Emmet, loading it first if needed.
+	 */
+	function syncEmmetForFile(file, view) {
+		if (!getEmmetSyntaxForFile(file)) return;
+		if (getLoadedEmmet()) fillEmmetSlot(view, file);
+		else if (appSettings.value.useEmmet !== false) requestEmmet();
+	}
+
+	/**
+	 * Adds Emmet to a view whose state was created before Emmet loaded.
+	 * @param {EditorView} view
+	 * @param {object} [file] the file shown, or none for the empty editor
+	 */
+	function fillEmmetSlot(view, file) {
+		const emmet = getLoadedEmmet();
+		const slot = emmetCompartment.get(view.state);
+		if (!emmet || !Array.isArray(slot) || slot.length) return;
+		const syntax = file ? getEmmetSyntaxForFile(file) : EmmetSyntax.html;
+		if (!syntax) return;
+		view.dispatch({
+			effects: emmetCompartment.reconfigure(
+				emmet.createEmmetExtensions(syntax),
+			),
+		});
 	}
 
 	function applyOptions(keys, targetEditor = null) {
@@ -1591,8 +1651,15 @@ async function EditorManager($header, $body) {
 			detachActiveLsp(pane, { invalidate: false });
 		}
 		try {
-			const extensions =
-				(await lspClientManager.getExtensionsForFile(metadata)) || [];
+			// The client only loads when a server could handle this file.
+			const extensions = hasLspServerFor(
+				metadata.languageId,
+				metadata.languageName,
+			)
+				? (await (
+						await loadLspClient()
+					).clientManager.getExtensionsForFile(metadata)) || []
+				: [];
 			if (token !== pane.lspRequestToken) return;
 			if (!isFileActiveInEditor(file, targetEditor)) return;
 			if (!extensions.length) {
@@ -1626,6 +1693,18 @@ async function EditorManager($header, $body) {
 		);
 	}
 
+	/**
+	 * Whether an enabled server handles this language, matching the client
+	 * manager's own check, so the client only loads when it could attach.
+	 */
+	function hasLspServerFor(languageId, languageName) {
+		const language = String(languageId ?? languageName ?? "").toLowerCase();
+		return (
+			Boolean(language) &&
+			serverRegistry.getServersForLanguage(language).length > 0
+		);
+	}
+
 	function detachLspForFile(file) {
 		if (!file || file.type !== "editor") return;
 		const uri = getFileLspUri(file);
@@ -1634,7 +1713,7 @@ async function EditorManager($header, $body) {
 		if (!pane) return;
 		const targetEditor = pane?.editor || editor;
 		try {
-			lspClientManager.detach(uri, targetEditor);
+			getLoadedLspClient()?.clientManager.detach(uri, targetEditor);
 		} catch (error) {
 			console.warn(`Failed to detach LSP client for ${uri}`, error);
 		}
@@ -1648,12 +1727,12 @@ async function EditorManager($header, $body) {
 
 	// Plugin already wires CSS completions; attach extras for related syntaxes.
 	const emmetCompletionSyntaxes = new Set([
-		EmmetKnownSyntax.scss,
-		EmmetKnownSyntax.less,
-		EmmetKnownSyntax.sass,
-		EmmetKnownSyntax.sss,
-		EmmetKnownSyntax.stylus,
-		EmmetKnownSyntax.postcss,
+		EmmetSyntax.scss,
+		EmmetSyntax.less,
+		EmmetSyntax.sass,
+		EmmetSyntax.sss,
+		EmmetSyntax.stylus,
+		EmmetSyntax.postcss,
 	]);
 
 	function maybeAttachEmmetCompletions(targetExtensions, syntax) {
@@ -1661,7 +1740,7 @@ async function EditorManager($header, $body) {
 		if (emmetCompletionSyntaxes.has(syntax)) {
 			targetExtensions.push(
 				EditorState.languageData.of(() => [
-					{ autocomplete: emmetCompletionSource },
+					{ autocomplete: getEmmetCompletionSource },
 				]),
 			);
 		}
@@ -1711,7 +1790,7 @@ async function EditorManager($header, $body) {
 		if (!pane.lastLspUri) return;
 		const targetEditor = pane.editor || editor;
 		try {
-			lspClientManager.detach(pane.lastLspUri, targetEditor);
+			getLoadedLspClient()?.clientManager.detach(pane.lastLspUri, targetEditor);
 		} catch (error) {
 			console.warn(
 				`Failed to detach LSP session for ${pane.lastLspUri}`,
@@ -1724,7 +1803,7 @@ async function EditorManager($header, $body) {
 	function applyLspSettings() {
 		const { lsp } = appSettings.value || {};
 		if (!lsp) return;
-		lspClientManager.setOptions({
+		setLspOptions({
 			allowNonTerminalWorkspace: lsp.allowNonTerminalWorkspace === true,
 		});
 		const overrides = lsp.servers || {};
@@ -1831,7 +1910,8 @@ async function EditorManager($header, $body) {
 			extensions: createMainEditorExtensions({
 				// Emmet needs highest precedence so place before default keymaps
 				emmetExtensions: createEmmetExtensionSet({
-					syntax: EmmetKnownSyntax.html,
+					syntax: EmmetSyntax.html,
+					request: false,
 				}),
 				baseExtensions: createConfiguredBaseExtensions(),
 				commandKeymapExtension: getCommandKeymapExtension(),
@@ -2877,6 +2957,21 @@ async function EditorManager($header, $body) {
 		);
 	}
 
+	/**
+	 * The language extension a file last had, for its mode. While a new one
+	 * loads (after the mode was set again, or settings in the language
+	 * signature changed), a recreated state keeps it instead of none, so the
+	 * text isn't drawn without colors until the new one arrives.
+	 */
+	function rememberLanguage(file, ext) {
+		file.__cmLastLanguage = { mode: file.currentMode, ext: ext || [] };
+	}
+
+	function lastLanguage(file) {
+		const last = file.__cmLastLanguage;
+		return last && last.mode === file.currentMode ? last.ext : [];
+	}
+
 	function markLanguageReady(file, languageSignature, ready) {
 		file.__cmLanguageSignature = languageSignature;
 		file.__cmLanguageReady = ready;
@@ -2896,6 +2991,7 @@ async function EditorManager($header, $body) {
 			file.session = targetEditor.state;
 			file.__cmCachedLanguageExtension = ext || [];
 			file.__cmCachedLanguageSignature = languageSignature;
+			rememberLanguage(file, ext);
 			markLanguageReady(file, languageSignature, true);
 		} catch (error) {
 			warnRecoverable("Failed to apply language extensions.", error, warnKey);
@@ -2918,8 +3014,15 @@ async function EditorManager($header, $body) {
 		}
 
 		let result;
+		// A load the file started early (EditorFile.preloadLanguage): its
+		// result if it's in, otherwise its promise, rather than another load.
+		const preloaded = file.__cmPreloadedLanguage;
+		file.__cmPreloadedLanguage = null;
 		try {
-			result = langExtFn();
+			result =
+				preloaded?.loader === langExtFn && preloaded.mode === file.currentMode
+					? (preloaded.ext ?? preloaded.promise)
+					: langExtFn();
 		} catch (_) {
 			markLanguageReady(file, languageSignature, true);
 			return [];
@@ -2935,6 +3038,7 @@ async function EditorManager($header, $body) {
 					}
 					file.__cmCachedLanguageExtension = ext || [];
 					file.__cmCachedLanguageSignature = languageSignature;
+					rememberLanguage(file, ext);
 					const pane = getFileLspPane(file);
 					if (!pane?.editor || pane.activeFile?.id !== fileId) {
 						return;
@@ -2951,12 +3055,13 @@ async function EditorManager($header, $body) {
 				.catch(() => {
 					markLanguageReady(file, languageSignature, true);
 				});
-			return [];
+			return lastLanguage(file);
 		}
 
 		markLanguageReady(file, languageSignature, true);
 		file.__cmCachedLanguageExtension = result || [];
 		file.__cmCachedLanguageSignature = languageSignature;
+		rememberLanguage(file, result);
 		return result || [];
 	}
 
@@ -3010,7 +3115,11 @@ async function EditorManager($header, $body) {
 					createEditorReadOnlyExtension(true, { canvas: canvasRenderer }),
 				),
 				...(text === undefined
-					? [placeholder(`Loading ${file.filename || "file"}...`)]
+					? [
+							placeholder(
+								file.loadError || `Loading ${file.filename || "file"}...`,
+							),
+						]
 					: []),
 			],
 		});
@@ -3088,6 +3197,7 @@ async function EditorManager($header, $body) {
 			const reusedState = getRawEditorState(file.session);
 			editor.setState(reusedState);
 			applyCurrentEditorOptions(file, { targetEditor: editor });
+			syncEmmetForFile(file, editor);
 
 			if (shouldApplyLanguage(file, reusedState, languageSignature)) {
 				const ext = resolveLanguageExtension(
@@ -3239,8 +3349,6 @@ async function EditorManager($header, $body) {
 
 			const scroller = editor?.scrollDOM;
 			if (scroller) {
-				if (hasTop) lastScrollTop = scroller.scrollTop;
-				if (hasLeft) lastScrollLeft = scroller.scrollLeft;
 				lockScrollbarScrollPosition(
 					{
 						top: hasTop ? scroller.scrollTop : undefined,
@@ -3285,40 +3393,40 @@ async function EditorManager($header, $body) {
 		const mode = (file?.currentMode || "").toLowerCase();
 		const name = (file?.filename || "").toLowerCase();
 		const ext = name.includes(".") ? name.split(".").pop() : "";
-		if (ext === "tsx" || mode.includes("tsx")) return EmmetKnownSyntax.tsx;
-		if (ext === "jsx" || mode.includes("jsx")) return EmmetKnownSyntax.jsx;
+		if (ext === "tsx" || mode.includes("tsx")) return EmmetSyntax.tsx;
+		if (ext === "jsx" || mode.includes("jsx")) return EmmetSyntax.jsx;
 		if (mode.includes("javascript") && (ext === "jsx" || ext === "tsx")) {
-			return ext === "tsx" ? EmmetKnownSyntax.tsx : EmmetKnownSyntax.jsx;
+			return ext === "tsx" ? EmmetSyntax.tsx : EmmetSyntax.jsx;
 		}
-		if (ext === "css" || mode.includes("css")) return EmmetKnownSyntax.css;
-		if (ext === "scss" || mode.includes("scss")) return EmmetKnownSyntax.scss;
-		if (ext === "sass" || mode.includes("sass")) return EmmetKnownSyntax.sass;
-		if (ext === "less" || mode.includes("less")) return EmmetKnownSyntax.less;
-		if (ext === "sss" || mode.includes("sss")) return EmmetKnownSyntax.sss;
+		if (ext === "css" || mode.includes("css")) return EmmetSyntax.css;
+		if (ext === "scss" || mode.includes("scss")) return EmmetSyntax.scss;
+		if (ext === "sass" || mode.includes("sass")) return EmmetSyntax.sass;
+		if (ext === "less" || mode.includes("less")) return EmmetSyntax.less;
+		if (ext === "sss" || mode.includes("sss")) return EmmetSyntax.sss;
 		if (ext === "styl" || ext === "stylus" || mode.includes("styl"))
-			return EmmetKnownSyntax.stylus;
+			return EmmetSyntax.stylus;
 		if (ext === "postcss" || mode.includes("postcss"))
-			return EmmetKnownSyntax.postcss;
-		if (ext === "xml" || mode.includes("xml")) return EmmetKnownSyntax.xml;
-		if (ext === "xsl" || mode.includes("xsl")) return EmmetKnownSyntax.xsl;
-		if (ext === "haml" || mode.includes("haml")) return EmmetKnownSyntax.haml;
+			return EmmetSyntax.postcss;
+		if (ext === "xml" || mode.includes("xml")) return EmmetSyntax.xml;
+		if (ext === "xsl" || mode.includes("xsl")) return EmmetSyntax.xsl;
+		if (ext === "haml" || mode.includes("haml")) return EmmetSyntax.haml;
 		if (
 			ext === "pug" ||
 			ext === "jade" ||
 			mode.includes("pug") ||
 			mode.includes("jade")
 		)
-			return EmmetKnownSyntax.pug;
-		if (ext === "slim" || mode.includes("slim")) return EmmetKnownSyntax.slim;
-		if (ext === "vue" || mode.includes("vue")) return EmmetKnownSyntax.vue;
-		if (ext === "php" || mode.includes("php")) return EmmetKnownSyntax.html;
+			return EmmetSyntax.pug;
+		if (ext === "slim" || mode.includes("slim")) return EmmetSyntax.slim;
+		if (ext === "vue" || mode.includes("vue")) return EmmetSyntax.vue;
+		if (ext === "php" || mode.includes("php")) return EmmetSyntax.html;
 		if (
 			ext === "htm" ||
 			ext === "html" ||
 			ext === "xhtml" ||
 			mode.includes("html")
 		)
-			return EmmetKnownSyntax.html;
+			return EmmetSyntax.html;
 		return null;
 	}
 
@@ -3344,6 +3452,7 @@ async function EditorManager($header, $body) {
 		isCodeMirror: true,
 		addFile,
 		readOnlyCompartment,
+		scheduleAutosave,
 		getFile,
 		getFilePane,
 		getPaneFiles,
@@ -3489,7 +3598,7 @@ async function EditorManager($header, $body) {
 		}
 	}
 
-	lspClientManager.setOptions({
+	setLspOptions({
 		resolveRoot: resolveRootUriForContext,
 		onClientIdle: ({ server, dispose }) => {
 			if (!server?.id || typeof dispose !== "function") return;
@@ -3497,8 +3606,8 @@ async function EditorManager($header, $body) {
 			// down every workspace sharing the server id (e.g. web-worker LSPs).
 			void (async () => {
 				await dispose();
-				const stillActive = lspClientManager
-					.getActiveClients()
+				const stillActive = getLoadedLspClient()
+					.clientManager.getActiveClients()
 					.some(
 						(state) =>
 							state.server?.id?.toLowerCase() === server.id.toLowerCase(),
@@ -3707,7 +3816,7 @@ async function EditorManager($header, $body) {
 		} else {
 			detachActiveLsp();
 			editor.dispatch({ effects: lspCompartment.reconfigure([]) });
-			await lspClientManager.dispose();
+			await getLoadedLspClient()?.clientManager.dispose();
 		}
 	});
 
@@ -3784,7 +3893,7 @@ async function EditorManager($header, $body) {
 	});
 
 	appSettings.on("update:lintGutter", function (value) {
-		lspClientManager.setOptions({
+		setLspOptions({
 			diagnosticsUiExtension: lspDiagnosticsUiExtension(value !== false, {
 				canvas: canvasRenderer,
 			}),
@@ -3892,19 +4001,7 @@ async function EditorManager($header, $body) {
 				manager.emit("update", "file-changed");
 				toggleProblemButton();
 
-				const { autosave } = appSettings.value;
-				if (file.uri && file.isUnsaved && autosave) {
-					timers.autosaveTimeout = setTimeout(() => {
-						timers.autosaveTimeout = null;
-						file.save(AUTO_SAVE)?.catch?.((error) => {
-							warnRecoverable(
-								`Failed to autosave ${file.filename || file.uri}`,
-								error,
-								`autosave-${file.id}`,
-							);
-						});
-					}, autosave);
-				}
+				scheduleAutosave(file);
 
 				file.markChanged = true;
 			}, TIMEOUT_VALUE);
@@ -3926,7 +4023,7 @@ async function EditorManager($header, $body) {
 		}
 	});
 
-	manager.on(["file-loaded"], (file) => {
+	manager.on(["file-loaded", "file-load-error"], (file) => {
 		if (!file || file.type !== "editor") return;
 		const pane = getFilePane(file);
 		if (pane?.activeFile?.id === file.id) {
@@ -4816,7 +4913,6 @@ async function EditorManager($header, $body) {
 			Math.abs(scroller.scrollTop - scrollbarScrollLockTop) > 1
 		) {
 			scroller.scrollTop = scrollbarScrollLockTop;
-			lastScrollTop = scroller.scrollTop;
 			restored = true;
 		}
 		if (
@@ -4824,7 +4920,6 @@ async function EditorManager($header, $body) {
 			Math.abs(scroller.scrollLeft - scrollbarScrollLockLeft) > 1
 		) {
 			scroller.scrollLeft = scrollbarScrollLockLeft;
-			lastScrollLeft = scroller.scrollLeft;
 			restored = true;
 		}
 		return restored;
@@ -4870,8 +4965,7 @@ async function EditorManager($header, $body) {
 		);
 		preventScrollbarV = true;
 		scroller.scrollTop = normalized * maxScroll;
-		lastScrollTop = scroller.scrollTop;
-		lockScrollbarScrollPosition({ top: lastScrollTop });
+		lockScrollbarScrollPosition({ top: scroller.scrollTop });
 	}
 
 	/**
@@ -4897,8 +4991,7 @@ async function EditorManager($header, $body) {
 		const maxScroll = Math.max(scroller.scrollWidth - scroller.clientWidth, 0);
 		preventScrollbarH = true;
 		scroller.scrollLeft = normalized * maxScroll;
-		lastScrollLeft = scroller.scrollLeft;
-		lockScrollbarScrollPosition({ left: lastScrollLeft });
+		lockScrollbarScrollPosition({ left: scroller.scrollLeft });
 	}
 
 	/**
@@ -4918,17 +5011,11 @@ async function EditorManager($header, $body) {
 		if (appSettings.value.textWrap || preventScrollbarH) return;
 		const scroller = editor?.scrollDOM;
 		if (!scroller) return;
-		const maxScroll = Math.max(scroller.scrollWidth - scroller.clientWidth, 0);
-		if (maxScroll <= 0) {
-			lastScrollLeft = 0;
-			$hScrollbar.value = 0;
-			return;
-		}
-		const scrollLeft = scroller.scrollLeft;
-		if (scrollLeft === lastScrollLeft) return;
-		lastScrollLeft = scrollLeft;
-		const factor = scrollLeft / maxScroll;
-		$hScrollbar.value = clamp01(factor);
+		syncScrollbarValue(
+			$hScrollbar,
+			scroller.scrollLeft,
+			Math.max(scroller.scrollWidth - scroller.clientWidth, 0),
+		);
 	}
 
 	/**
@@ -4945,7 +5032,6 @@ async function EditorManager($header, $body) {
 		const maxScroll = Math.max(scroller.scrollWidth - scroller.clientWidth, 0);
 		if (maxScroll <= 0) {
 			$hScrollbar.hide();
-			lastScrollLeft = 0;
 			$hScrollbar.value = 0;
 			return;
 		}
@@ -4982,12 +5068,10 @@ async function EditorManager($header, $body) {
 		);
 		if (maxScrollTop <= 0) {
 			$vScrollbar.hide();
-			lastScrollTop = 0;
 			$vScrollbar.value = 0;
 		} else {
-			if (!preventScrollbarV && metrics.scrollTop !== lastScrollTop) {
-				lastScrollTop = metrics.scrollTop;
-				$vScrollbar.value = clamp01(metrics.scrollTop / maxScrollTop);
+			if (!preventScrollbarV) {
+				syncScrollbarValue($vScrollbar, metrics.scrollTop, maxScrollTop);
 			}
 			$vScrollbar.render();
 		}
@@ -5003,14 +5087,12 @@ async function EditorManager($header, $body) {
 		);
 		if (maxScrollLeft <= 0) {
 			$hScrollbar.hide();
-			lastScrollLeft = 0;
 			$hScrollbar.value = 0;
 			return;
 		}
 
-		if (!preventScrollbarH && metrics.scrollLeft !== lastScrollLeft) {
-			lastScrollLeft = metrics.scrollLeft;
-			$hScrollbar.value = clamp01(metrics.scrollLeft / maxScrollLeft);
+		if (!preventScrollbarH) {
+			syncScrollbarValue($hScrollbar, metrics.scrollLeft, maxScrollLeft);
 		}
 		$hScrollbar.render();
 	}
@@ -5022,20 +5104,11 @@ async function EditorManager($header, $body) {
 		if (preventScrollbarV) return;
 		const scroller = editor?.scrollDOM;
 		if (!scroller) return;
-		const maxScroll = Math.max(
-			scroller.scrollHeight - scroller.clientHeight,
-			0,
+		syncScrollbarValue(
+			$vScrollbar,
+			scroller.scrollTop,
+			Math.max(scroller.scrollHeight - scroller.clientHeight, 0),
 		);
-		if (maxScroll <= 0) {
-			lastScrollTop = 0;
-			$vScrollbar.value = 0;
-			return;
-		}
-		const scrollTop = scroller.scrollTop;
-		if (scrollTop === lastScrollTop) return;
-		lastScrollTop = scrollTop;
-		const factor = scrollTop / maxScroll;
-		$vScrollbar.value = clamp01(factor);
 	}
 
 	/**
@@ -5051,7 +5124,6 @@ async function EditorManager($header, $body) {
 		);
 		if (maxScroll <= 0) {
 			$vScrollbar.hide();
-			lastScrollTop = 0;
 			$vScrollbar.value = 0;
 			return;
 		}

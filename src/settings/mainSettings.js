@@ -1,19 +1,21 @@
 import settingsPage from "components/settingsPage";
 import confirm from "dialogs/confirm";
-import rateBox from "dialogs/rateBox";
+import loader from "dialogs/loader";
 import actionStack from "lib/actionStack";
 import { APP_ICONS } from "lib/appIcons";
 import config from "lib/config";
 import openFile from "lib/openFile";
+import platform from "lib/platform";
 import { bindPrivacyChoices } from "lib/privacyChoicesController.mjs";
-import { requestProPurchase } from "lib/removeAds";
+import trackPromotionImpressions from "lib/promotionImpressions";
+import restoreProPurchase from "lib/restoreProPurchase";
 import appSettings from "lib/settings";
 import settings from "lib/settings";
 import { showPrivacyOptions, subscribePrivacyState } from "lib/startAd";
-import openAdRewardsPage from "pages/adRewards";
 import appIconSetting, { preloadAppIconSetting } from "pages/appIconSetting";
 import Changelog from "pages/changelog/changelog";
 import plugins from "pages/plugins";
+import openProPage from "pages/pro";
 import Sponsors from "pages/sponsors";
 import themeSetting from "pages/themeSetting";
 import helpers from "utils/helpers";
@@ -167,14 +169,6 @@ export default function mainSettings() {
 			category: categories.aboutAcode,
 			chevron: true,
 		},
-		{
-			key: "rateapp",
-			text: strings["rate acode"],
-			icon: "star_outline",
-			info: strings["settings-info-main-rateapp"],
-			category: categories.aboutAcode,
-			chevron: true,
-		},
 	];
 
 	if (!config.HAS_PRO) {
@@ -194,23 +188,26 @@ export default function mainSettings() {
 
 	if (!config.HAS_PRO) {
 		items.push({
-			key: "adRewards",
-			text: strings["earn ad-free time"],
-			icon: "play_arrow",
-			info: strings["settings-info-main-ad-rewards"],
-			category: categories.supportAcode,
-			chevron: true,
-		});
-		items.push({
 			key: "removeads",
-			text: strings["remove ads"],
-			icon: "block",
-			info: `${strings["settings-info-main-remove-ads"]}${!helpers.shouldAllowExternalPurchase() ? ` ${strings["iap-pro-purchase-warning"]}` : ""}`,
+			text: "Acode Pro",
+			icon: "stars",
+			info: `${strings["remove ads"]}. ${strings["settings-info-main-pro"]}`,
 			category: categories.supportAcode,
 			chevron: true,
 		});
 	}
 
+	if (platform.isIOS) {
+		items.push({
+			key: "restorePurchases",
+			text: strings["restore purchases"] || "Restore purchases",
+			icon: "cached",
+			category: categories.supportAcode,
+			chevron: true,
+		});
+	}
+
+	const promotionIds = new Map();
 	// Add promotion items from cached data
 	const cachedPromotions = helpers.parseJSON(
 		localStorage.getItem("cached_promotions"),
@@ -219,8 +216,10 @@ export default function mainSettings() {
 		categories.promotions = strings["settings-category-discover-apps"];
 		cachedPromotions.forEach((promo) => {
 			if (!promo.url || !promo.label || !/^https?:\/\//.test(promo.url)) return;
+			const key = `promo-${encodeURIComponent(promo.url)}`;
+			if (typeof promo.id === "string") promotionIds.set(key, promo.id);
 			items.push({
-				key: `promo-${encodeURIComponent(promo.url)}`,
+				key,
 				text: promo.label,
 				image: typeof promo.icon === "string" ? promo.icon : null,
 				info: typeof promo.link_text === "string" ? promo.link_text : "",
@@ -261,10 +260,6 @@ export default function mainSettings() {
 				Sponsors();
 				break;
 
-			case "rateapp":
-				rateBox();
-				break;
-
 			case "privacyChoices":
 				loader.create(
 					strings["privacy choices"] || "Privacy Choices",
@@ -284,10 +279,6 @@ export default function mainSettings() {
 
 			case "plugins":
 				plugins();
-				break;
-
-			case "adRewards":
-				openAdRewardsPage();
 				break;
 
 			case "formatter":
@@ -312,11 +303,12 @@ export default function mainSettings() {
 				break;
 
 			case "removeads":
-				try {
-					if (await requestProPurchase()) this.remove();
-				} catch (error) {
-					helpers.error(error);
-				}
+				if (await openProPage({ source: "settings" })) this.remove();
+				break;
+
+			case "restorePurchases":
+				await restoreProPurchase();
+				if (config.HAS_PRO) page.setItemVisibility("removeads", false);
 				break;
 
 			case "changeLog":
@@ -348,8 +340,15 @@ export default function mainSettings() {
 		});
 	}
 	page.show();
-
-	appSettings.uiSettings["main-settings"] = page;
+	if (promotionIds.size) {
+		const $items = page.getListElement().querySelectorAll("[data-key]");
+		const promotionItems = new Map(
+			[...$items]
+				.filter(({ dataset }) => promotionIds.has(dataset.key))
+				.map(($item) => [$item, promotionIds.get($item.dataset.key)]),
+		);
+		page.onClose(trackPromotionImpressions(promotionItems));
+	}
 
 	const lazyPages = {
 		"app-settings": otherSettings,
@@ -363,23 +362,53 @@ export default function mainSettings() {
 		"lsp-settings": lspSettings,
 	};
 
+	const sessionKeys = ["main-settings", ...Object.keys(lazyPages)];
+	const previousEntries = Object.fromEntries(
+		sessionKeys.map((key) => [
+			key,
+			Object.getOwnPropertyDescriptor(appSettings.uiSettings, key),
+		]),
+	);
 	const instantiated = {};
+	const getters = {};
+	// Closed pages must leave uiSettings: the united settings search reads it
+	// from pages opened outside Settings, and a Settings page opened beneath
+	// this one needs its own entries back.
+	page.onClose(() => {
+		for (const subPage of Object.values(instantiated)) {
+			subPage?.dispose?.();
+		}
+		for (const key of sessionKeys) {
+			if (!isOwnEntry(key)) continue;
+			delete appSettings.uiSettings[key];
+			if (previousEntries[key]) {
+				Object.defineProperty(
+					appSettings.uiSettings,
+					key,
+					previousEntries[key],
+				);
+			}
+		}
+	});
+
+	appSettings.uiSettings["main-settings"] = page;
 
 	for (const [key, initializer] of Object.entries(lazyPages)) {
 		delete appSettings.uiSettings[key];
+		getters[key] = () => {
+			if (!(key in instantiated)) {
+				instantiated[key] = initializer();
+				Object.defineProperty(appSettings.uiSettings, key, {
+					value: instantiated[key],
+					writable: true,
+					configurable: true,
+					enumerable: true,
+				});
+			}
+			return instantiated[key];
+		};
 		Object.defineProperty(appSettings.uiSettings, key, {
-			get() {
-				if (!(key in instantiated)) {
-					instantiated[key] = initializer();
-					Object.defineProperty(appSettings.uiSettings, key, {
-						value: instantiated[key],
-						writable: true,
-						configurable: true,
-						enumerable: true,
-					});
-				}
-				return instantiated[key];
-			},
+			get: getters[key],
 			set(val) {
 				instantiated[key] = val;
 				Object.defineProperty(appSettings.uiSettings, key, {
@@ -392,6 +421,16 @@ export default function mainSettings() {
 			configurable: true,
 			enumerable: false,
 		});
+	}
+
+	function isOwnEntry(key) {
+		const entry = Object.getOwnPropertyDescriptor(appSettings.uiSettings, key);
+		if (!entry) return false;
+		if (key === "main-settings") return entry.value === page;
+		return (
+			entry.get === getters[key] ||
+			(key in instantiated && entry.value === instantiated[key])
+		);
 	}
 }
 

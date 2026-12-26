@@ -8,8 +8,9 @@ import anchor from "markdown-it-anchor";
 import MarkdownItGitHubAlerts from "markdown-it-github-alerts";
 import mimeType from "mime-types";
 import mustache from "mustache";
+import browser from "native/browser";
 import openMarkdownPreview from "pages/markdownPreview";
-import browser from "plugins/browser";
+import hasTraversalSegment from "utils/hasTraversalSegment";
 import helpers from "utils/helpers";
 import Url from "utils/Url";
 import $_console from "views/console.hbs";
@@ -30,14 +31,16 @@ const CONSOLE_THEME_STATE = "__acode_console_theme.json";
  * @param {Boolean} isConsole
  * @param {"inapp"|"browser"} target
  * @param {Boolean} runFile
+ * @param {EditorFile} [file] file to run, captured when the run was requested
  */
 async function run(
 	isConsole = false,
 	target = appSettings.value.previewMode,
 	runFile = false,
+	file = editorManager.activeFile,
 ) {
 	/** @type {EditorFile} */
-	const activeFile = isConsole ? null : editorManager.activeFile;
+	const activeFile = isConsole ? null : file;
 
 	if (!isConsole && Url.extname(activeFile?.filename || "") === ".md") {
 		if (!(await activeFile?.canRun())) return;
@@ -150,7 +153,7 @@ async function run(
 		isConsole = true;
 		target = "inapp";
 		filename = "console.html";
-		pathName = `${ASSETS_DIRECTORY}www/`;
+		pathName = ASSETS_DIRECTORY;
 		port = config.CONSOLE_PORT;
 	}
 
@@ -192,6 +195,11 @@ async function run(
 	function handleRequest(req) {
 		const reqId = req.requestId;
 		let reqPath = req.path.substring(1);
+
+		if (hasTraversalSegment(reqPath)) {
+			error(reqId);
+			return;
+		}
 
 		if (!reqPath || reqPath.endsWith("/")) {
 			reqPath += "index.html";
@@ -571,7 +579,7 @@ async function run(
 	 */
 	function openBrowser() {
 		console.count("openBrowser");
-		const src = `http://localhost:${port}/${filename}`;
+		const src = `http://127.0.0.1:${port}/${filename}`;
 		if (target === "browser") {
 			system.openInBrowser(src);
 			return;

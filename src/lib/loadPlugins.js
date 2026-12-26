@@ -1,5 +1,7 @@
+import { loadTerminalManager } from "components/terminal/loader";
 import fsOperation from "../fileSystem";
 import Url from "../utils/Url";
+import fileTypeHandler from "./fileTypeHandler";
 import loadPlugin from "./loadPlugin";
 import settings from "./settings";
 
@@ -37,6 +39,10 @@ const PLUGIN_LOAD_TIMEOUT = 15000;
 const PLUGIN_DISABLE_TIMEOUT = 60000;
 let pluginDisabledUpdateQueue = Promise.resolve();
 let initialPluginLoadComplete = false;
+const initialPluginLoadWaiters = [];
+/** Plugins still loading in the background after PLUGIN_LOAD_TIMEOUT. */
+const SLOW_PLUGIN_LOADS = new Set();
+let handlerHistoryPending = false;
 
 class PluginLoadTimeoutError extends Error {
 	constructor() {
@@ -88,6 +94,13 @@ export default async function loadPlugins(loadOnlyTheme = false) {
 			});
 		}
 
+		if (!loadOnlyTheme && pluginsToLoad.length) {
+			// Plugins may use the synchronous terminal APIs, so have them ready.
+			await loadTerminalManager().catch((error) => {
+				console.error("Failed to load terminal module:", error);
+			});
+		}
+
 		const loadPromises = pluginsToLoad.map(async (pluginDir) => {
 			const pluginId = Url.basename(pluginDir.url);
 
@@ -112,18 +125,28 @@ export default async function loadPlugins(loadOnlyTheme = false) {
 		});
 
 		await Promise.allSettled(loadPromises);
+		if (!loadOnlyTheme) {
+			handlerHistoryPending = true;
+			recordHandlerHistory();
+		}
 
 		acode[onPluginsLoadCompleteCallback]();
 		return results.filter(Boolean).length;
 	} finally {
 		if (!loadOnlyTheme) {
 			initialPluginLoadComplete = true;
+			for (const resolve of initialPluginLoadWaiters.splice(0)) resolve();
 		}
 	}
 }
 
 export function isInitialPluginLoadComplete() {
 	return initialPluginLoadComplete;
+}
+
+export function waitForInitialPluginLoad() {
+	if (initialPluginLoadComplete) return Promise.resolve();
+	return new Promise((resolve) => initialPluginLoadWaiters.push(resolve));
 }
 
 export async function loadPluginWithTimeout(pluginId, justInstalled = false) {
@@ -155,6 +178,12 @@ export async function loadPluginWithTimeout(pluginId, justInstalled = false) {
 	} catch (error) {
 		if (error instanceof PluginLoadTimeoutError) {
 			markPluginTimedOut(pluginId, pluginState);
+			SLOW_PLUGIN_LOADS.add(pluginId);
+			const finished = () => {
+				SLOW_PLUGIN_LOADS.delete(pluginId);
+				recordHandlerHistory();
+			};
+			pluginLoadPromise.then(finished, finished);
 			return false;
 		}
 
@@ -186,6 +215,18 @@ async function markPluginBroken(pluginId, error) {
 
 	AUTO_DISABLED_PLUGINS.add(pluginId);
 	await updatePluginDisabled(pluginId, true);
+}
+
+/**
+ * Records which extensions plugins handle once the initial load is done and
+ * no timed-out plugin is still loading, since it may register a handler late.
+ * A plugin that never finishes leaves the history unset, so shared files keep
+ * waiting for plugins as before.
+ */
+function recordHandlerHistory() {
+	if (!handlerHistoryPending || SLOW_PLUGIN_LOADS.size) return;
+	handlerHistoryPending = false;
+	fileTypeHandler.markHandledExtensionsKnown();
 }
 
 function markPluginTimedOut(pluginId, pluginState) {
