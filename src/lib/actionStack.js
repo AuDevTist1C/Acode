@@ -1,4 +1,5 @@
 import confirm from "dialogs/confirm";
+import platform from "lib/platform";
 import appSettings from "lib/settings";
 
 const stack = [];
@@ -49,13 +50,14 @@ export default {
 	 * @param {object} fun
 	 * @param {string} fun.id
 	 * @param {Function} fun.action
+	 * @param {() => void} [fun.onClear] Synchronous cleanup on bulk removal; must not return a Promise.
 	 */
 	push(fun) {
 		stack.push(fun);
 	},
 	/**
 	 * Pop action from stack
-	 * @param {number} repeat pop action multiple times
+	 * @param {number} [repeat] pop action multiple times
 	 * @returns
 	 */
 	async pop(repeat) {
@@ -75,8 +77,10 @@ export default {
 			fun.action();
 			return;
 		}
+		if (!platform.appExit) return;
 
-		if (appSettings.value.confirmOnExit) {
+		// Back can be pressed on the splash screen, before the language is loaded.
+		if (globalThis.strings && appSettings.value.confirmOnExit) {
 			let closeMessage =
 				acode.exitAppMessage || strings["close app"].capitalize(0);
 			confirmation = await confirm(strings.warning, closeMessage);
@@ -131,12 +135,22 @@ export default {
 		mark = stack.length;
 	},
 	/**
-	 * Remove all actions that are pushed after marked positions (using `setMark()`)
+	 * Remove the marked entries, reset the mark, then run onClear callbacks top-first.
+	 * Cleanup must be synchronous: returned Promises are neither awaited nor caught.
+	 * Callbacks should avoid stack mutations unless deliberate; newly pushed entries
+	 * and new marks survive this clear.
 	 */
 	clearFromMark() {
 		if (mark === null) return;
-		stack.splice(mark);
+		const removed = stack.splice(mark);
 		mark = null;
+		for (const entry of removed.reverse()) {
+			try {
+				entry.onClear?.();
+			} catch (error) {
+				console.error(error);
+			}
+		}
 	},
 	freeze() {
 		freeze = true;

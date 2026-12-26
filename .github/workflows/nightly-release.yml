@@ -14,9 +14,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  unit-tests:
+    if: ${{ github.repository_owner == 'Acode-Foundation' }}
+    uses: ./.github/workflows/unit-tests.yml
+
+  android-tests:
+    if: ${{ github.repository_owner == 'Acode-Foundation' }}
+    uses: ./.github/workflows/native-tests.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      android_only: true
+
   build:
     if: ${{ github.repository_owner == 'Acode-Foundation' }}
-    uses: Acode-Foundation/acode/.github/workflows/nightly-build.yml@main
+    uses: ./.github/workflows/nightly-build.yml
     permissions:
       contents: read
       pull-requests: read
@@ -28,7 +41,7 @@ jobs:
       is_trusted_pr: false
 
   release:
-    needs: build
+    needs: [unit-tests, android-tests, build]
     runs-on: ubuntu-latest
     if: ${{ github.repository_owner == 'Acode-Foundation' && needs.build.result == 'success' }}
     permissions:
@@ -51,7 +64,7 @@ jobs:
           persist-credentials: true
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4.1.3
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Set Publish Metadata
         shell: bash
@@ -152,7 +165,7 @@ jobs:
         id: notes
         continue-on-error: true
         run: |
-          RELEASE_NOTES="$(node utils/scripts/generate-release-notes.js \
+          RELEASE_NOTES="$(node dev/scripts/generate-release-notes.js \
             ${{ github.repository_owner }} Acode ${{ github.sha }} \
             --format md --from-tag ${{ steps.prev.outputs.tag_commit }} --important-only --quiet --changelog-only || true)"
           {

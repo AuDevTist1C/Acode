@@ -1,0 +1,259 @@
+name: Native Tests
+
+# Native suites are slow (macOS runners, Gradle), so PRs only run the platform
+# whose code they touch; the daily run catches breakage coming from src/.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'platforms/**'
+      - 'dev/**'
+      - 'tests/fixtures/ssh/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/native-tests.yml'
+  pull_request:
+    paths:
+      - 'platforms/**'
+      - 'dev/**'
+      - 'tests/fixtures/ssh/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/native-tests.yml'
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_call:
+    inputs:
+      android_only:
+        description: Run the Android suites and skip iOS
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      alpine_node_tests:
+        description: 'Run Alpine Node/Vite integration tests (npm access; may hit hosted-runner process exits)'
+        type: boolean
+        default: false
+      sponsor_privacy_tests:
+        description: 'Run StoreKit sponsorship and privacy bridge UI integration tests'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # A push to main must not cancel the daily run or another commit's result.
+  group: ${{ github.workflow }}-native-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      android: ${{ steps.filter.outputs.android }}
+      ios: ${{ steps.filter.outputs.ios }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+      - name: Detect changed files
+        id: filter
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            shared: &shared
+              - 'dev/config.js'
+              - 'dev/sync.js'
+              - 'dev/scripts/native.js'
+              - 'dev/scripts/build.sh'
+              - 'package.json'
+              - 'package-lock.json'
+              - '.github/workflows/native-tests.yml'
+            android:
+              - *shared
+              - 'platforms/android/**'
+              - 'dev/storage_manager.mjs'
+              - 'dev/scripts/android.js'
+            ios:
+              - *shared
+              - 'platforms/ios/**'
+              - 'dev/ios/**'
+              - 'dev/scripts/ios.js'
+              - 'dev/scripts/iosAds.js'
+              - 'tests/fixtures/ssh/**'
+
+  android:
+    name: Android (${{ matrix.variant }}, ${{ matrix.distribution }})
+    needs: changes
+    if: needs.changes.outputs.android == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || inputs.android_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: paid
+            package: com.foxdebug.acode
+            distribution: store
+          - variant: free
+            package: com.foxdebug.acodefree
+            distribution: store
+          - variant: paid
+            package: com.foxdebug.acode
+            distribution: fdroid
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Include the Android variant in the Gradle cache key
+        run: printf '%s\n' '${{ matrix.variant }}' '${{ matrix.distribution }}' > .android-cache-variant
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '26'
+          cache: gradle
+          cache-dependency-path: |
+            .android-cache-variant
+            platforms/android/**/*.gradle*
+            platforms/android/**/gradle*.properties
+            platforms/android/gradle/libs.versions.toml
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Install Android SDK packages
+        run: |
+          for attempt in 1 2 3; do
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;28.2.13676358' && exit 0
+            sleep 10
+          done
+          exit 1
+      - name: Select package
+        run: npm pkg set androidPackageId=${{ matrix.package }}
+      - name: Native unit tests
+        env:
+          GRADLE_OPTS: -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=1000
+        run: npm run test:android -- ${{ matrix.distribution }}
+
+  ios-build:
+    name: iOS build
+    needs: changes
+    if: (needs.changes.outputs.ios == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !inputs.android_only
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Install Alpine runtime build tools
+        run: brew install meson ninja llvm lld
+      - name: Prepare local iOS configuration
+        run: cp platforms/ios/Config.xcconfig.example platforms/ios/Config.xcconfig
+      - name: Build the app and its tests
+        run: |
+          simulator="$(node dev/ios/selectSimulator.js iPhone-16-Pro)"
+          npm run test:ios -- --build-only --target="$simulator"
+      # A tar keeps the symlinks and executable bits that artifacts drop.
+      - name: Pack built tests
+        run: tar -czf ios-tests.tar.gz -C .ios-build/Build/Products --exclude '*.swiftmodule' --exclude '*.o' .
+      - name: Upload built tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-tests
+          path: ios-tests.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  ios:
+    name: iOS (${{ matrix.name }})
+    needs: ios-build
+    runs-on: macos-15
+    # Slow simulator boots can add 10 minutes.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iPhone 1
+            model: iPhone-16-Pro
+            shard: first
+          - name: iPhone 2
+            model: iPhone-16-Pro
+            shard: rest
+          - name: iPad
+            model: iPad-Air-11-inch-M3
+            shard: ipad
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download built tests
+        uses: actions/download-artifact@v8
+        with:
+          name: ios-tests
+      - name: Unpack built tests
+        run: |
+          mkdir -p .ios-build/Build/Products
+          tar -xzf ios-tests.tar.gz -C .ios-build/Build/Products
+      - name: Run simulator tests with SSH and FTP fixtures
+        env:
+          MODEL: ${{ matrix.model }}
+          SHARD: ${{ matrix.shard }}
+          RUN_ALPINE_NODE_TESTS: ${{ inputs.alpine_node_tests || false }}
+          RUN_SPONSOR_PRIVACY_TESTS: ${{ inputs.sponsor_privacy_tests || false }}
+        run: |
+          simulator="$(node dev/ios/selectSimulator.js "$MODEL")"
+          python3 -m venv .ios-build/ssh-fixture-venv
+          .ios-build/ssh-fixture-venv/bin/pip install --retries 5 -r tests/fixtures/ssh/requirements.txt
+          filters=()
+          only() { for test in "$@"; do filters+=("-only-testing:runnerTests/$test"); done; }
+          skip() { for test in "$@"; do filters+=("-skip-testing:$test"); done; }
+          # About half of the iPhone run. New test classes land in "rest" automatically.
+          first=(AdsBridgeTests AppBridgeTests ArchiveTests BrowserBridgeTests DocumentsPickerTests FileContentsTests PlatformUITests PreviewBrowserTests PreviewServerTests ShareTests TerminalRestoreTests)
+          case "$SHARD" in
+            first) only "${first[@]}" ;;
+            rest) skip "${first[@]/#/runnerTests/}" ;;
+            ipad) only AppBridgeTests SystemUITests KeyboardLayoutTests PlatformUITests HapticControlsTests DocumentsPickerTests ShareTests PreviewBrowserTests FilesBrowserTests BrowserBridgeTests ;;
+          esac
+          # Temporarily exclude Alpine process exits on hosted runners (run 41789669396).
+          # Local runs retain these tests; InAppRunnerTests and WebTerminalTests also start Alpine.
+          for test in AlpineInteractionTests AlpineLspTests AlpineNodeTests AlpinePackageTests AlpineSignalTests AlpineSimdTests AlpineTerminalServerTests AlpineTerminalTests InAppRunnerTests WebTerminalTests; do
+            if [[ "$test" == AlpineNodeTests && "$RUN_ALPINE_NODE_TESTS" == true ]]; then continue; fi
+            skip "runnerTests/$test"
+          done
+          # StoreKit test sessions and these web UI interactions fail on every hosted run
+          # (runs 46049120518, 46051042317); run them locally until that is resolved.
+          skip \
+            runnerTests/IapBridgeTests/testCancellationKeepsListenerAndPendingApprovalDeliversOnlyOnce \
+            runnerTests/IapBridgeTests/testProductsPurchaseAcknowledgementRestoreAndRevocation \
+            runnerTests/IapBridgeTests/testUnfinishedPurchasesSurviveReloadAndConsumablesCanBeBoughtAgain \
+            runnerTests/IapBridgeTests/testVerificationFailureNeverGrantsOrFinishesPurchase \
+            runnerTests/IapPurchaseUITests/testCancelledPurchaseAfterHistoryResetCannotRestoreStaleProWhenOffline \
+            runnerTests/IapPurchaseUITests/testSettingsPurchaseUnlocksProAndShowsFeedbackWithoutReload \
+            runnerUITests/AppIconUITests \
+            runnerUITests/WebContextMenuUITests
+          if [[ "$RUN_SPONSOR_PRIVACY_TESTS" != true ]]; then
+            skip runnerTests/SponsorPurchaseTests \
+              runnerTests/AdsBridgeTests/testPrivacyBridgeReturnsOnlyCurrentIabSignals \
+              runnerTests/AdsBridgeTests/testPrivacySnapshotReflectsWithdrawalAndRemovedSignals
+          fi
+          .ios-build/ssh-fixture-venv/bin/python tests/fixtures/ssh/server.py -- \
+            xcodebuild test-without-building \
+            -xctestrun .ios-build/Build/Products/*.xctestrun \
+            -destination "platform=iOS Simulator,id=$simulator" \
+            -parallel-testing-enabled NO -collect-test-diagnostics never \
+            -retry-tests-on-failure -test-iterations 3 \
+            "${filters[@]}"

@@ -1,7 +1,8 @@
 import settings from "lib/settings";
-import mimeType from "mime-types";
+import withLocalNetworkPermission from "lib/withLocalNetworkPermission";
 import { decode, encode } from "utils/encodings";
 import helpers from "utils/helpers";
+import loadMimeTypes from "utils/mimeTypes";
 import Path from "utils/Path";
 import Url from "utils/Url";
 import internalFs from "./internalFs";
@@ -44,7 +45,8 @@ class SftpClient {
 	 * @param {String} filename
 	 * @param {boolean} stat
 	 */
-	lsDir(filename = this.#path) {
+	async lsDir(filename = this.#path) {
+		const mimeType = await loadMimeTypes();
 		return new Promise((resolve, reject) => {
 			sftp.isConnected(async (connectionID) => {
 				(async () => {
@@ -395,7 +397,9 @@ class SftpClient {
 		}
 
 		pendingConnectionID = this.#connectionID;
-		pendingConnection = this.#connectWithRetry();
+		pendingConnection = withLocalNetworkPermission(() =>
+			this.#connectWithRetry(),
+		);
 
 		try {
 			return await pendingConnection;
@@ -412,9 +416,9 @@ class SftpClient {
 	 * @param {string} requestID Native request ID used for cancellation
 	 */
 	testConnection(requestID) {
-		return new Promise((resolve, reject) => {
-			sftp.testProfile(this.#profileID, requestID, 10000, resolve, reject);
-		});
+		return withLocalNetworkPermission(() =>
+			helpers.promisify(sftp.testProfile, this.#profileID, requestID, 10000),
+		);
 	}
 
 	/** Cancel an in-flight profile test. */
@@ -459,6 +463,7 @@ class SftpClient {
 	async stat() {
 		if (this.#stat) return this.#stat;
 
+		const mimeType = await loadMimeTypes();
 		return new Promise((resolve, reject) => {
 			sftp.isConnected(async (connectionID) => {
 				(async () => {

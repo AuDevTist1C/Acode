@@ -1,16 +1,17 @@
 import settingsPage from "components/settingsPage";
+import toast from "components/toast";
 import confirm from "dialogs/confirm";
-import rateBox from "dialogs/rateBox";
+import loader from "dialogs/loader";
 import actionStack from "lib/actionStack";
 import { APP_ICONS } from "lib/appIcons";
 import config from "lib/config";
 import openFile from "lib/openFile";
+import platform from "lib/platform";
 import { bindPrivacyChoices } from "lib/privacyChoicesController.mjs";
-import { requestProPurchase } from "lib/removeAds";
+import { requestProPurchase, restorePurchases } from "lib/removeAds";
 import appSettings from "lib/settings";
 import settings from "lib/settings";
 import { showPrivacyOptions, subscribePrivacyState } from "lib/startAd";
-import openAdRewardsPage from "pages/adRewards";
 import appIconSetting, { preloadAppIconSetting } from "pages/appIconSetting";
 import Changelog from "pages/changelog/changelog";
 import plugins from "pages/plugins";
@@ -167,14 +168,6 @@ export default function mainSettings() {
 			category: categories.aboutAcode,
 			chevron: true,
 		},
-		{
-			key: "rateapp",
-			text: strings["rate acode"],
-			icon: "star_outline",
-			info: strings["settings-info-main-rateapp"],
-			category: categories.aboutAcode,
-			chevron: true,
-		},
 	];
 
 	if (!config.HAS_PRO) {
@@ -193,19 +186,28 @@ export default function mainSettings() {
 	}
 
 	if (!config.HAS_PRO) {
-		items.push({
-			key: "adRewards",
-			text: strings["earn ad-free time"],
-			icon: "play_arrow",
-			info: strings["settings-info-main-ad-rewards"],
-			category: categories.supportAcode,
-			chevron: true,
-		});
+		const purchaseWarning =
+			strings[
+				platform.isIOS
+					? "iap-pro-purchase-warning-ios"
+					: "iap-pro-purchase-warning"
+			];
+
 		items.push({
 			key: "removeads",
 			text: strings["remove ads"],
 			icon: "block",
-			info: `${strings["settings-info-main-remove-ads"]}${!helpers.shouldAllowExternalPurchase() ? ` ${strings["iap-pro-purchase-warning"]}` : ""}`,
+			info: `${strings["settings-info-main-remove-ads"]}${!helpers.shouldAllowExternalPurchase() ? ` ${purchaseWarning}` : ""}`,
+			category: categories.supportAcode,
+			chevron: true,
+		});
+	}
+
+	if (platform.isIOS) {
+		items.push({
+			key: "restorePurchases",
+			text: strings["restore purchases"] || "Restore purchases",
+			icon: "cached",
 			category: categories.supportAcode,
 			chevron: true,
 		});
@@ -261,10 +263,6 @@ export default function mainSettings() {
 				Sponsors();
 				break;
 
-			case "rateapp":
-				rateBox();
-				break;
-
 			case "privacyChoices":
 				loader.create(
 					strings["privacy choices"] || "Privacy Choices",
@@ -284,10 +282,6 @@ export default function mainSettings() {
 
 			case "plugins":
 				plugins();
-				break;
-
-			case "adRewards":
-				openAdRewardsPage();
 				break;
 
 			case "formatter":
@@ -316,6 +310,26 @@ export default function mainSettings() {
 					if (await requestProPurchase()) this.remove();
 				} catch (error) {
 					helpers.error(error);
+				}
+				break;
+
+			case "restorePurchases":
+				loader.create(
+					strings["restore purchases"] || "Restore purchases",
+					strings["loading..."],
+				);
+				try {
+					const purchases = await restorePurchases();
+					if (config.HAS_PRO) page.setItemVisibility("removeads", false);
+					toast(
+						purchases.length
+							? strings["purchases restored"] || "Purchases restored"
+							: strings["no purchases to restore"] || "No purchases to restore",
+					);
+				} catch (error) {
+					helpers.error(error);
+				} finally {
+					loader.destroy();
 				}
 				break;
 
@@ -349,8 +363,6 @@ export default function mainSettings() {
 	}
 	page.show();
 
-	appSettings.uiSettings["main-settings"] = page;
-
 	const lazyPages = {
 		"app-settings": otherSettings,
 		"file-settings": filesSettings,
@@ -363,23 +375,53 @@ export default function mainSettings() {
 		"lsp-settings": lspSettings,
 	};
 
+	const sessionKeys = ["main-settings", ...Object.keys(lazyPages)];
+	const previousEntries = Object.fromEntries(
+		sessionKeys.map((key) => [
+			key,
+			Object.getOwnPropertyDescriptor(appSettings.uiSettings, key),
+		]),
+	);
 	const instantiated = {};
+	const getters = {};
+	// Closed pages must leave uiSettings: the united settings search reads it
+	// from pages opened outside Settings, and a Settings page opened beneath
+	// this one needs its own entries back.
+	page.onClose(() => {
+		for (const subPage of Object.values(instantiated)) {
+			subPage?.dispose?.();
+		}
+		for (const key of sessionKeys) {
+			if (!isOwnEntry(key)) continue;
+			delete appSettings.uiSettings[key];
+			if (previousEntries[key]) {
+				Object.defineProperty(
+					appSettings.uiSettings,
+					key,
+					previousEntries[key],
+				);
+			}
+		}
+	});
+
+	appSettings.uiSettings["main-settings"] = page;
 
 	for (const [key, initializer] of Object.entries(lazyPages)) {
 		delete appSettings.uiSettings[key];
+		getters[key] = () => {
+			if (!(key in instantiated)) {
+				instantiated[key] = initializer();
+				Object.defineProperty(appSettings.uiSettings, key, {
+					value: instantiated[key],
+					writable: true,
+					configurable: true,
+					enumerable: true,
+				});
+			}
+			return instantiated[key];
+		};
 		Object.defineProperty(appSettings.uiSettings, key, {
-			get() {
-				if (!(key in instantiated)) {
-					instantiated[key] = initializer();
-					Object.defineProperty(appSettings.uiSettings, key, {
-						value: instantiated[key],
-						writable: true,
-						configurable: true,
-						enumerable: true,
-					});
-				}
-				return instantiated[key];
-			},
+			get: getters[key],
 			set(val) {
 				instantiated[key] = val;
 				Object.defineProperty(appSettings.uiSettings, key, {
@@ -392,6 +434,16 @@ export default function mainSettings() {
 			configurable: true,
 			enumerable: false,
 		});
+	}
+
+	function isOwnEntry(key) {
+		const entry = Object.getOwnPropertyDescriptor(appSettings.uiSettings, key);
+		if (!entry) return false;
+		if (key === "main-settings") return entry.value === page;
+		return (
+			entry.get === getters[key] ||
+			(key in instantiated && entry.value === instantiated[key])
+		);
 	}
 }
 

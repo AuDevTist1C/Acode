@@ -25,6 +25,7 @@ vi.mock("cm/editorUtils", () => ({
 	})),
 }));
 vi.mock("dialogs/alert", () => ({ default: vi.fn() }));
+vi.mock("dialogs/confirm", () => ({ default: vi.fn() }));
 vi.mock("dialogs/select", () => ({ default: vi.fn() }));
 vi.mock("fileSystem", () => ({ default: vi.fn() }));
 vi.mock("lib/auth", () => ({ default: {} }));
@@ -145,6 +146,21 @@ describe("file session persistence", () => {
 		expect(JSON.parse(localStorage.files)[0].folds).toEqual(file.restoredFolds);
 	});
 
+	it("persists current and saved EOL state", () => {
+		const file = createOpenFile("file:///eol.js", {});
+		file.eol = "windows";
+		file.eolOverridden = true;
+		file.isUnsaved = true;
+		globalThis.editorManager.files.push(file);
+
+		saveState();
+
+		const savedFile = JSON.parse(localStorage.files)[0];
+		expect(savedFile.eol).toBe("windows");
+		expect(savedFile.savedEol).toBe("unix");
+		expect(savedFile.eolOverridden).toBe(true);
+	});
+
 	it("keeps the restored cursor while a remote tab is still loading", () => {
 		const file = createOpenFile("sftp://example.com/restored.js", {});
 		file.loaded = false;
@@ -191,6 +207,9 @@ function createOpenFile(uri, options) {
 		lastScrollLeft: 0,
 		editable: true,
 		encoding: "UTF-8",
+		eol: "unix",
+		savedEol: "unix",
+		eolOverridden: false,
 		persistInSession: options.persistInSession,
 	};
 }

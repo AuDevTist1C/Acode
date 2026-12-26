@@ -1,7 +1,7 @@
 import settingsPage from "components/settingsPage";
-import confirm from "dialogs/confirm";
 import config from "lib/config";
 import fonts from "lib/fonts";
+import confirmReloadApp from "lib/reloadApp";
 import appSettings from "lib/settings";
 import scrollSettings from "./scrollSettings";
 
@@ -198,6 +198,21 @@ export default function editorSettings() {
 			category: categories.editing,
 		},
 		{
+			key: "maxFileSize",
+			text: strings["max file size"],
+			value: values.maxFileSize,
+			prompt: strings["max file size"],
+			promptType: "number",
+			promptOptions: {
+				test(value) {
+					value = Number(value);
+					return Number.isInteger(value) && value >= 1 && value <= 100;
+				},
+			},
+			info: strings["settings-info-editor-max-file-size"],
+			category: categories.editing,
+		},
+		{
 			key: "liveAutoCompletion",
 			text: strings["live autocompletion"],
 			checkbox: values.liveAutoCompletion,
@@ -364,9 +379,13 @@ export default function editorSettings() {
 		valueInTail: true,
 	});
 
-	// The page is created once and kept, so follow the renderer from here.
+	// Main settings rebuilds its sub-pages on each open and disposes them on close.
 	appSettings.on("update:editorRenderer", updateCanvasSettings);
 	appSettings.on("update:stickyScroll", updateCanvasSettings);
+	page.dispose = () => {
+		appSettings.off("update:editorRenderer", updateCanvasSettings);
+		appSettings.off("update:stickyScroll", updateCanvasSettings);
+	};
 
 	return page;
 
@@ -400,16 +419,16 @@ export default function editorSettings() {
 				if (value === appSettings.value[key]) return;
 				await appSettings.update({ [key]: value });
 				if (
-					(key === "editorRenderer" ||
-						appSettings.value.editorRenderer === "canvas") &&
-					(await confirm(strings.info, strings["reload to apply"]))
+					key === "editorRenderer" ||
+					appSettings.value.editorRenderer === "canvas"
 				) {
-					await reloadApp();
+					await confirmReloadApp();
 				}
 				return;
 
 			case "stickyScrollMaxLines":
 			case "cursorBlinkRate":
+			case "maxFileSize":
 				appSettings.update({ [key]: Number.parseInt(value) });
 				break;
 
@@ -422,12 +441,5 @@ export default function editorSettings() {
 				});
 				break;
 		}
-	}
-
-	/** Reload once open files' edits are cached and the session is saved. */
-	async function reloadApp() {
-		await window.editorManager?.flushCacheWrites?.();
-		window.acode?.exec("save-state");
-		location.reload();
 	}
 }

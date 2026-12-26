@@ -18,20 +18,29 @@ import actions from "handlers/quickTools";
 import { openTabContextMenuOnRelease } from "handlers/tabContextMenu";
 import tag from "html-tag-js";
 import quickToolsAdapters from "lib/quickToolsAdapter";
-import mimeTypes from "mime-types";
 import { applyHighlightStyles } from "utils/codeHighlight";
+import { detectEol, normalizeEol } from "utils/eol";
+import haptic from "utils/haptic";
 import helpers from "utils/helpers";
-import Path from "utils/Path";
+import loadMimeTypes from "utils/mimeTypes";
 import { readRemoteFilePreview } from "utils/remoteFilePreview";
 import Url from "utils/Url";
 import config from "./config";
-import { isInitialPluginLoadComplete } from "./loadPlugins";
 import openFolder from "./openFolder";
-import run from "./run";
+import recommendModePlugin from "./recommendModePlugin";
+import runLazily from "./runLazily";
 import saveFile from "./saveFile";
 import appSettings from "./settings";
 
+/** Characters, about 8 MB of plain text. */
+const LARGE_DOC_LENGTH = 8_000_000;
+
+let lastLargeLoad = Promise.resolve();
+
 let mainCSSStyleSheet = null;
+// Read main.css once at startup: parsing its text for the first tab page is
+// much cheaper than serializing every rule of the document's sheet.
+const mainCSSText = preloadMainCSSText();
 // Internal save origin; plugin save events keep their existing shape.
 export const AUTO_SAVE = Symbol("auto-save");
 
@@ -52,6 +61,21 @@ function restoreSessionSelection(state, selection) {
 	return state.update({
 		selection: EditorSelection.create(ranges, mainIndex),
 	}).state;
+}
+
+function preloadMainCSSText() {
+	const preload = { value: null };
+	const href = document.querySelector(
+		'link[rel="stylesheet"][href$="main.css"]',
+	)?.href;
+	if (!href) return preload;
+	fetch(href)
+		.then((response) => (response.ok ? response.text() : null))
+		.then((text) => {
+			if (!mainCSSStyleSheet) preload.value = text;
+		})
+		.catch((error) => console.warn("Failed to preload main.css", error));
+	return preload;
 }
 
 function getMainCSSStyleSheet() {
@@ -146,6 +170,34 @@ function createSessionProxy(state, file) {
 		editorManager.emit("file-content-changed", file);
 		editorManager.onupdate("file-changed");
 		editorManager.emit("update", "file-changed");
+		editorManager.scheduleAutosave?.(file);
+	}
+
+	/**
+	 * The view showing this file, focused or not. Editing only the stored state
+	 * of a file shown in a pane would be undone when that pane syncs back.
+	 */
+	function getLiveView() {
+		const pane = editorManager.getFilePane?.(file);
+		if (pane?.editor && pane.activeFile?.id === file.id) return pane.editor;
+		const { activeFile, editor } = editorManager;
+		return activeFile?.id === file.id ? editor : null;
+	}
+
+	/**
+	 * @param {EditorState} state
+	 * @param {(doc: import("@codemirror/state").Text) => import("@codemirror/state").ChangeSpec} createChanges
+	 */
+	function applyChanges(state, createChanges) {
+		const view = getLiveView();
+		if (view) {
+			view.dispatch({ changes: createChanges(view.state.doc) });
+			return;
+		}
+		file._setRawSession(
+			state.update({ changes: createChanges(state.doc) }).state,
+		);
+		recordInactiveEdit();
 	}
 
 	return new Proxy(state, {
@@ -162,26 +214,8 @@ function createSessionProxy(state, file) {
 			// Ace-compatible method: setValue(text)
 			if (prop === "setValue") {
 				return (text) => {
-					const newText = String(text ?? "");
-					const { activeFile, editor } = editorManager;
-					if (activeFile?.id === file.id && editor) {
-						// Active file: dispatch to live EditorView
-						editor.dispatch({
-							changes: {
-								from: 0,
-								to: editor.state.doc.length,
-								insert: newText,
-							},
-						});
-					} else {
-						// Inactive file: update stored state
-						file._setRawSession(
-							target.update({
-								changes: { from: 0, to: target.doc.length, insert: newText },
-							}).state,
-						);
-						recordInactiveEdit();
-					}
+					const insert = String(text ?? "");
+					applyChanges(target, (doc) => ({ from: 0, to: doc.length, insert }));
 				};
 			}
 
@@ -218,20 +252,11 @@ function createSessionProxy(state, file) {
 			// Ace-compatible method: insert(position, text)
 			if (prop === "insert") {
 				return (position, text) => {
-					const { activeFile, editor } = editorManager;
-					const offset = positionToOffset(position, target.doc);
-					if (activeFile?.id === file.id && editor) {
-						editor.dispatch({
-							changes: { from: offset, insert: String(text ?? "") },
-						});
-					} else {
-						file._setRawSession(
-							target.update({
-								changes: { from: offset, insert: String(text ?? "") },
-							}).state,
-						);
-						recordInactiveEdit();
-					}
+					const insert = String(text ?? "");
+					applyChanges(target, (doc) => ({
+						from: positionToOffset(position, doc),
+						insert,
+					}));
 				};
 			}
 
@@ -242,15 +267,7 @@ function createSessionProxy(state, file) {
 					const from = positionToOffset(range.start, target.doc);
 					const to = positionToOffset(range.end, target.doc);
 					const removed = target.doc.sliceString(from, to);
-					const { activeFile, editor } = editorManager;
-					if (activeFile?.id === file.id && editor) {
-						editor.dispatch({ changes: { from, to, insert: "" } });
-					} else {
-						file._setRawSession(
-							target.update({ changes: { from, to, insert: "" } }).state,
-						);
-						recordInactiveEdit();
-					}
+					applyChanges(target, () => ({ from, to, insert: "" }));
 					return removed;
 				};
 			}
@@ -259,21 +276,12 @@ function createSessionProxy(state, file) {
 			if (prop === "replace") {
 				return (range, text) => {
 					if (!range) return;
-					const from = positionToOffset(range.start, target.doc);
-					const to = positionToOffset(range.end, target.doc);
-					const { activeFile, editor } = editorManager;
-					if (activeFile?.id === file.id && editor) {
-						editor.dispatch({
-							changes: { from, to, insert: String(text ?? "") },
-						});
-					} else {
-						file._setRawSession(
-							target.update({
-								changes: { from, to, insert: String(text ?? "") },
-							}).state,
-						);
-						recordInactiveEdit();
-					}
+					const insert = String(text ?? "");
+					applyChanges(target, (doc) => ({
+						from: positionToOffset(range.start, doc),
+						to: positionToOffset(range.end, doc),
+						insert,
+					}));
 				};
 			}
 
@@ -300,22 +308,6 @@ function createSessionProxy(state, file) {
 			return value;
 		},
 	});
-}
-
-function maybeRecommendLanguageModeExtension(file, modeInfo) {
-	if (appSettings.value.recommendExtensions === false) return;
-	if (!isInitialPluginLoadComplete()) return;
-	if (modeInfo?.name !== "text" || modeInfo.supportsFile(file.filename)) return;
-	if (helpers.isBinary(file.filename || file.uri)) return;
-
-	void import("./languageModeRecommendations").then(
-		({ default: recommend }) => {
-			recommend(file, modeInfo);
-		},
-		(error) => {
-			console.warn("Failed to load language mode recommendations.", error);
-		},
-	);
 }
 
 /**
@@ -348,6 +340,9 @@ function maybeRecommendLanguageModeExtension(file, modeInfo) {
  * @property {object} [pane] target editor pane
  * @property {boolean} [isPanePlaceholder] temporary empty tab for an empty pane
  * @property {boolean} [persistInSession] restore the tab in a future app session
+ * @property {'unix'|'windows'} [eol] current end-of-line style
+ * @property {'unix'|'windows'|null} [savedEol] end-of-line style last saved or loaded from disk
+ * @property {boolean} [eolOverridden] whether the current end-of-line style was explicitly selected
  * @property {boolean} [highlightStyles] adopt static CodeMirror highlight CSS into the custom tab shadow root
  */
 
@@ -408,11 +403,16 @@ export default class EditorFile {
 	 * @type {EditorState}
 	 */
 	#rawSession = null;
+	/** The mode's language loader `currentLanguageExtension` came from. */
+	#modeLoader = null;
 	/**
 	 * Encoding of the text e.g. 'gbk'
 	 * @type {string}
 	 */
 	encoding = appSettings.value.defaultFileEncoding;
+	#eol = "unix";
+	#savedEol = "unix";
+	#eolOverridden = false;
 	/**
 	 * Weather file is readonly
 	 * @type {boolean}
@@ -475,6 +475,11 @@ export default class EditorFile {
 	#cacheWritePromise = null;
 	#hasCache = false;
 	#savedDoc = null;
+	/**
+	 * Why the last load stopped, while the tab stays open to try again
+	 * @type {string|null}
+	 */
+	loadError = null;
 	/**
 	 * Whether to show run button or not
 	 */
@@ -592,11 +597,16 @@ export default class EditorFile {
 								CSSStyleSheet.prototype.replaceSync
 							) {
 								try {
-									const cssText = Array.from(sharedSheet.cssRules)
-										.map((rule) => rule.cssText)
-										.join("\n");
-									const constructedSheet = new CSSStyleSheet();
+									const cssText =
+										mainCSSText.value ??
+										Array.from(sharedSheet.cssRules)
+											.map((rule) => rule.cssText)
+											.join("\n");
+									const constructedSheet = new CSSStyleSheet({
+										baseURL: sharedSheet.href,
+									});
 									constructedSheet.replaceSync(cssText);
+									mainCSSText.value = null;
 									shadow.adoptedStyleSheets = [constructedSheet];
 									adopted = true;
 									mainCSSStyleSheet = constructedSheet;
@@ -695,6 +705,20 @@ export default class EditorFile {
 			options?.diskMtime ?? options?.savedMtime,
 		);
 		this.hasDiskConflict = !!options?.hasDiskConflict;
+		this.#eol = normalizeEol(options?.eol ?? detectEol(options?.text));
+		if (options?.savedEol !== undefined) {
+			this.#savedEol =
+				options.savedEol === null ? null : normalizeEol(options.savedEol);
+		} else if (
+			options?.eol !== undefined ||
+			options?.text !== undefined ||
+			!options?.uri
+		) {
+			this.#savedEol = this.#eol;
+		} else {
+			this.#savedEol = null;
+		}
+		this.#eolOverridden = !!options?.eolOverridden;
 		this.#hasVersionMetadata =
 			options?.docVersion !== undefined ||
 			options?.savedVersion !== undefined ||
@@ -750,7 +774,7 @@ export default class EditorFile {
 				// the long press / right click ends.
 				this.#tab.oncontextmenu = (event) => {
 					if (appSettings.value.vibrateOnTap) {
-						navigator.vibrate(config.VIBRATION_TIME);
+						haptic(config.VIBRATION_TIME);
 					}
 					openTabContextMenuOnRelease(this, event);
 				};
@@ -776,7 +800,10 @@ export default class EditorFile {
 			this.#setupSession();
 		}
 
-		if (options?.render ?? true) this.render();
+		const render = options?.render ?? true;
+		// A shown file's language loads while its text is read, not after.
+		if (render && this.#type === "editor") this.preloadLanguage();
+		if (render) this.render();
 		if (this.loaded) void this.scheduleCacheWrite(0);
 	}
 
@@ -948,30 +975,39 @@ export default class EditorFile {
 	 * End of line
 	 */
 	get eol() {
-		const { doc } = this.session;
-		for (let lineNumber = 1; lineNumber <= doc.lines; lineNumber++) {
-			if (doc.line(lineNumber).text.includes("\r")) return "windows";
-		}
-		return "unix";
+		return this.#eol;
+	}
+
+	get savedEol() {
+		return this.#savedEol;
+	}
+
+	adoptEol(value) {
+		value = normalizeEol(value);
+		this.#savedEol = value;
+		if (!this.#eolOverridden) this.#eol = value;
+		this.refreshUnsavedState();
+	}
+
+	get eolOverridden() {
+		return this.#eolOverridden;
 	}
 
 	/**
 	 * End of line
-	 * @param {'windows'|'unit'} value
+	 * @param {'windows'|'unix'} value
 	 */
 	set eol(value) {
 		if (this.type !== "editor") return;
-		if (this.eol === value) return;
-		let text = getDocText(this.session.doc);
+		value = normalizeEol(value);
+		if (this.eol === value && this.#savedEol !== null) return;
 
-		if (value === "windows") {
-			text = text.replace(/\n(?<!\r\n)/g, "\r\n");
-		} else {
-			text = text.replace(/\r/g, "");
-		}
-
-		// Update the document in the session
-		this.session.setValue(text);
+		this.#eolOverridden = true;
+		this.#eol = value;
+		this.refreshUnsavedState();
+		editorManager.onupdate("file-changed");
+		editorManager.emit("update", "file-changed");
+		editorManager.scheduleAutosave?.(this);
 	}
 
 	/**
@@ -1004,6 +1040,7 @@ export default class EditorFile {
 			this.savedVersion = this.docVersion;
 			this.hasDiskConflict = false;
 			this.#savedDoc = this.#rawSession?.doc || this.#savedDoc;
+			this.#savedEol = this.#eol;
 		}
 		this.#isUnsaved = value;
 
@@ -1082,16 +1119,22 @@ export default class EditorFile {
 	hasUnsavedChanges() {
 		if (this.type !== "editor") return false;
 		const currentDoc = this.#rawSession?.doc;
+		const eolChanged =
+			this.#savedEol === null
+				? this.#eolOverridden
+				: this.#eol !== this.#savedEol;
 		if (currentDoc && this.#savedDoc) {
 			return (
 				this.hasDiskConflict ||
 				this.deletedFile ||
+				eolChanged ||
 				!currentDoc.eq(this.#savedDoc)
 			);
 		}
 		return (
 			this.hasDiskConflict ||
 			this.deletedFile ||
+			eolChanged ||
 			this.docVersion !== this.savedVersion
 		);
 	}
@@ -1101,8 +1144,14 @@ export default class EditorFile {
 		return this.#isUnsaved;
 	}
 
-	markLoaded({ mtime, isUnsaved = false, savedDoc = null } = {}) {
+	markLoaded({ mtime, isUnsaved = false, savedDoc = null, eol } = {}) {
 		const normalizedMtime = helpers.normalizeMtime(mtime);
+		this.#eolOverridden = false;
+		if (eol !== undefined) {
+			this.#eol = normalizeEol(eol);
+			this.#savedEol = this.#eol;
+		}
+		if (this.#savedEol === null) this.#savedEol = this.#eol;
 		this.docVersion = isUnsaved ? 1 : 0;
 		this.savedVersion = isUnsaved ? 0 : this.docVersion;
 		this.cacheVersion = -1;
@@ -1130,8 +1179,9 @@ export default class EditorFile {
 		if (!this.#isUnsaved) this.isUnsaved = true;
 	}
 
-	markSaved({ mtime, savedDoc, savedVersion } = {}) {
+	markSaved({ mtime, savedDoc, savedVersion, eol } = {}) {
 		const normalizedMtime = helpers.normalizeMtime(mtime);
+		this.#eolOverridden = false;
 		this.savedVersion = Number.isFinite(savedVersion)
 			? savedVersion
 			: this.docVersion;
@@ -1140,6 +1190,7 @@ export default class EditorFile {
 		this.hasDiskConflict = false;
 		this.#hasVersionMetadata = true;
 		this.#savedDoc = savedDoc || this.#rawSession?.doc || null;
+		this.#savedEol = normalizeEol(eol ?? this.#eol);
 		this.isUnsaved = this.hasUnsavedChanges();
 	}
 
@@ -1206,14 +1257,17 @@ export default class EditorFile {
 		const text = getDocText(this.session.doc);
 
 		try {
-			const fs = fsOperation(this.cacheFile);
-			const exists = await fs.exists();
+			// Restoring a partly written backup would replace the document.
+			const tempName = `${this.id}.tmp`;
+			const temp = fsOperation(Url.join(CACHE_STORAGE, tempName));
+			if (await temp.exists()) await temp.delete();
 			if (!this.#tab) return;
-			if (!exists) {
-				await fsOperation(CACHE_STORAGE).createFile(this.id, text);
-			} else {
-				await fs.writeFile(text);
+			await fsOperation(CACHE_STORAGE).createFile(tempName, text);
+			if (!this.#tab) {
+				await temp.delete();
+				return;
 			}
+			await temp.renameTo(this.id);
 			if (!this.#tab) return;
 			this.#hasCache = true;
 			this.cacheVersion = writeVersion;
@@ -1504,6 +1558,45 @@ export default class EditorFile {
 	}
 
 	/**
+	 * Start loading the file's language before the editor needs it, while the
+	 * text of a file being opened or restored is read. The editor takes the
+	 * result synchronously if it's in by then, or waits for this load rather
+	 * than starting another (`__cmPreloadedLanguage`), so the text is drawn
+	 * with colors from its first frame, or as soon as the language is in. On
+	 * a slow phone the text was drawn without colors for up to a second.
+	 */
+	preloadLanguage() {
+		const loader = this.currentLanguageExtension;
+		const mode = this.currentMode;
+		if (typeof loader !== "function") return;
+		try {
+			const promise = loader();
+			if (typeof promise?.then !== "function") return;
+			this.__cmPreloadedLanguage = { loader, mode, promise, ext: null };
+			promise.then(
+				(ext) => {
+					if (
+						this.currentLanguageExtension === loader &&
+						this.currentMode === mode
+					)
+						this.__cmPreloadedLanguage = {
+							loader,
+							mode,
+							promise,
+							ext: ext || [],
+						};
+				},
+				() => {
+					if (this.__cmPreloadedLanguage?.promise === promise)
+						this.__cmPreloadedLanguage = null;
+				},
+			);
+		} catch (_) {
+			// The editor reports language errors when it applies the file.
+		}
+	}
+
+	/**
 	 * Sets syntax highlighting of the file.
 	 * @param {string} [mode]
 	 * @param {{ recommend?: boolean }} [options]
@@ -1514,13 +1607,7 @@ export default class EditorFile {
 		this.#emit("changemode", event);
 		if (event.defaultPrevented) return;
 
-		if (!mode) {
-			const ext = Path.extname(this.filename);
-			const modes = helpers.parseJSON(localStorage.modeassoc);
-			if (modes?.[ext]) {
-				mode = modes[ext];
-			}
-		}
+		if (!mode) mode = helpers.getAssociatedMode(this.filename);
 
 		let modeInfo = mode ? getMode(mode) : null;
 		if (!modeInfo) {
@@ -1528,13 +1615,21 @@ export default class EditorFile {
 		}
 		mode = modeInfo?.name || String(mode || "text").toLowerCase();
 
-		// Store mode info for later use when creating editor view
+		// Store mode info for later use when creating editor view. setMode runs
+		// again for every file once plugins load (one may claim the mode); when
+		// the mode and its loader didn't change, the loaded language is kept, or
+		// the editor would draw the file without it until it loads again.
+		const loader = modeInfo?.getExtension() || null;
+		const unchanged = mode === this.currentMode && loader === this.#modeLoader;
 		this.currentMode = mode;
-		this.currentLanguageExtension = modeInfo?.getExtension() || null;
-		this.__cmCachedLanguageExtension = null;
-		this.__cmCachedLanguageSignature = null;
+		if (!unchanged) {
+			this.#modeLoader = loader;
+			this.currentLanguageExtension = loader;
+			this.__cmCachedLanguageExtension = null;
+			this.__cmCachedLanguageSignature = null;
+		}
 		if (options.recommend !== false) {
-			maybeRecommendLanguageModeExtension(this, modeInfo);
+			recommendModePlugin(this.filename, modeInfo);
 		}
 
 		// sets file icon
@@ -1567,6 +1662,7 @@ export default class EditorFile {
 
 		if (activeFile?.id === this.id && wasActivePane) {
 			syncQuickToolsVisibility(this);
+			void this.load();
 			return;
 		}
 
@@ -1788,7 +1884,10 @@ export default class EditorFile {
 	async #fileAction(action, mimeType) {
 		try {
 			const uri = await this.#getShareableUri();
-			if (!mimeType) mimeType = mimeTypes.lookup(this.name) || "text/plain";
+			if (!mimeType) {
+				const mimeTypes = await loadMimeTypes();
+				mimeType = mimeTypes.lookup(this.name) || "text/plain";
+			}
 			system.fileAction(
 				uri,
 				this.filename,
@@ -1847,12 +1946,28 @@ export default class EditorFile {
 		const isTransportFile = protocol === "ftp:" || protocol === "sftp:";
 		const { cursorPos, editable } = this.#loadOptions;
 		let started = false;
+		let finishLargeLoad = null;
+		this.#setLoadError(null);
 
 		try {
 			const cacheFs = fsOperation(this.cacheFile);
 			const cacheExists = await cacheFs.exists();
 			if (!this.#tab) return;
-			if (cacheExists) value = await cacheFs.readFile("utf-8");
+			if (cacheExists) {
+				const cacheStat = await cacheFs.stat().catch(() => null);
+				finishLargeLoad = await startLargeLoad(cacheStat);
+				if (!this.#tab) return;
+				value = helpers.hasMemoryToOpen(cacheStat)
+					? await readBackup(cacheFs)
+					: null;
+				if (!this.#tab) return;
+				// Failing would close the tab, and its backup of unsaved edits with it.
+				if (value === null) {
+					this.#setLoadError(strings["error-no-memory"]);
+					toast(strings["error-no-memory"]);
+					return;
+				}
+			}
 			if (!this.#tab) return;
 			this.#hasCache = cacheExists;
 
@@ -1867,6 +1982,7 @@ export default class EditorFile {
 			if (!this.#tab) return;
 			let file = null;
 			let loadedMtime = this.savedMtime;
+			let loadedEol = null;
 			let savedDoc = null;
 
 			if (!cacheExists && isTransportFile) {
@@ -1900,9 +2016,16 @@ export default class EditorFile {
 				if (!this.#tab) return;
 				if (fileExists) {
 					const stat = await file.stat?.().catch(() => null);
+					// A stalled connection must not hold back the local tabs.
+					if (/^(file|content):$/.test(protocol))
+						finishLargeLoad = await startLargeLoad(stat);
 					if (!this.#tab) return;
 					loadedMtime = helpers.getStatMtime(stat);
+					if (!helpers.hasMemoryToOpen(stat)) {
+						throw new Error(strings["error-no-memory"]);
+					}
 					const diskValue = await file.readFile(this.encoding);
+					loadedEol = detectEol(diskValue);
 					savedDoc = EditorState.create({ doc: diskValue }).doc;
 					value = diskValue;
 				} else {
@@ -1926,7 +2049,12 @@ export default class EditorFile {
 				// Recovery data is the document, not a newly verified disk snapshot.
 				this.#savedDoc = isUnsaved ? null : this.#rawSession.doc;
 			} else {
-				this.markLoaded({ mtime: loadedMtime, isUnsaved, savedDoc });
+				this.markLoaded({
+					mtime: loadedMtime,
+					isUnsaved,
+					savedDoc,
+					eol: loadedEol ?? detectEol(value),
+				});
 			}
 			this.#loadOptions = null;
 			this.markChanged = true;
@@ -1953,12 +2081,20 @@ export default class EditorFile {
 			window.log("error", "Unable to load: " + this.filename);
 			window.log("error", error);
 		} finally {
+			finishLargeLoad?.();
 			this.loading = false;
 			if (started && this.#tab) {
 				this.#setRemoteLoading(false);
 				this.#emit("loadend", createFileEvent(this));
 			}
 		}
+	}
+
+	/** Shows why the tab is still unloaded in place of the loading placeholder. */
+	#setLoadError(message) {
+		if (this.loadError === message) return;
+		this.loadError = message;
+		editorManager.emit("file-load-error", this);
 	}
 
 	#setRemoteLoading(loading) {
@@ -2018,17 +2154,22 @@ export default class EditorFile {
 			});
 		if (event.defaultPrevented || this.type !== "editor")
 			return Promise.resolve(false);
+		const save = () =>
+			saveFile(this, as, { automatic, savedDoc: this.#savedDoc });
+		const cacheWrite = this.flushCacheWrite();
+		// Writing a large file twice at once can run out of memory.
+		const isLarge = this.session?.doc?.length > LARGE_DOC_LENGTH;
 		return Promise.all([
-			this.flushCacheWrite(),
-			saveFile(this, as, { automatic, savedDoc: this.#savedDoc }),
-		]).then(([, saved]) => saved === true);
+			isLarge ? cacheWrite.then(() => (this.#tab ? save() : false)) : save(),
+			cacheWrite,
+		]).then(([saved]) => saved === true);
 	}
 
 	#run(file) {
 		const event = createFileEvent(this);
 		this.#emit("run", event);
 		if (event.defaultPrevented) return;
-		run(false, appSettings.value.previewMode, file);
+		void runLazily(false, appSettings.value.previewMode, file);
 	}
 
 	#updateTab() {
@@ -2156,6 +2297,33 @@ function tabOnclick(e) {
 		return;
 	}
 	this.makeActive();
+}
+
+/** @returns {Promise<string|null>} null when the backup doesn't fit in memory. */
+async function readBackup(cacheFs) {
+	try {
+		return await cacheFs.readFile("utf-8");
+	} catch (error) {
+		if (helpers.isMemoryError(error)) return null;
+		throw error;
+	}
+}
+
+/**
+ * Large files load one at a time, so the memory check of each one sees what
+ * the ones before it have used.
+ * @param {{length?: number, size?: number}} [stat]
+ * @returns {Promise<(() => void)|null>} Lets the next large file load.
+ */
+async function startLargeLoad(stat) {
+	if (!helpers.isLargeFile(stat)) return null;
+	const previousLoad = lastLargeLoad;
+	let finish;
+	lastLargeLoad = new Promise((resolve) => {
+		finish = resolve;
+	});
+	await previousLoad;
+	return finish;
 }
 
 function createFileEvent(file) {

@@ -11,6 +11,13 @@ import path from "./Path";
 import Uri from "./Uri";
 import Url from "./Url";
 
+/** Opening text peaks at about this many times its size across the app and its WebView. */
+const OPEN_MEMORY_FACTOR = 8;
+/** Bytes. Android can report no memory to spare long before a file this small fails to open. */
+const SMALL_FILE_SIZE = 5_000_000;
+const MEMORY_ERROR =
+	/OutOfMemoryError|allocation failed|Invalid string length/i;
+
 export default {
 	/**
 	 * @deprecated This method is deprecated, use 'encodings.decode' instead.
@@ -104,7 +111,7 @@ export default {
 	},
 	/**
 	 * Gets error message from error object
-	 * @param {Error} err
+	 * @param {unknown} err
 	 * @param  {...string} args
 	 */
 	errorMessage(err, ...args) {
@@ -128,6 +135,19 @@ export default {
 		return msg + (extra ? "<br>" + extra : "");
 	},
 	/**
+	 * Whether an error represents a native picker being dismissed by the user.
+	 * Covers the `code === 0` convention and the "Operation cancelled" string
+	 * Android and iOS pickers report.
+	 * @param {any} err
+	 * @returns {boolean}
+	 */
+	isCancelled(err) {
+		if (!err) return false;
+		if (typeof err === "object" && err.code === 0) return true;
+		const message = typeof err === "string" ? err : err.message;
+		return /cancel/i.test(message || "");
+	},
+	/**
 	 * Maps common native errors (e.g. revoked SAF permissions) to a message
 	 * people can act on. Returns null when the error isn't recognised.
 	 * @param {string} msg
@@ -148,6 +168,9 @@ export default {
 		if (/ENOSPC|No space left on device/i.test(msg)) {
 			return strings["error-no-space"];
 		}
+		if (MEMORY_ERROR.test(msg)) {
+			return strings["error-no-memory"];
+		}
 		if (
 			/UnknownHostException|ConnectException|SocketTimeoutException|ECONNREFUSED|ETIMEDOUT/i.test(
 				msg,
@@ -164,7 +187,7 @@ export default {
 	 * @returns {PromiseLike<void>}
 	 */
 	error(err, ...args) {
-		if (err.code === 0) {
+		if (err?.code === 0) {
 			toast(err);
 			return;
 		}
@@ -176,11 +199,11 @@ export default {
 
 		let msg = this.errorMessage(err, ...args);
 		const base = this.errorMessage(err);
-		const friendly = this.friendlyErrorMessage(base);
+		const friendly = err?.cause ? base : this.friendlyErrorMessage(base);
 		if (friendly) {
 			// Keep the raw native message for bug reports, but out of the way
 			const raw = document.createElement("div");
-			raw.textContent = base;
+			raw.textContent = err?.cause ? this.errorMessage(err.cause) : base;
 			const extra = msg.slice(base.length);
 			msg = `${friendly}${extra}<details class="error-details"><summary>${strings["error details"]}</summary><code>${raw.innerHTML}</code></details>`;
 		}
@@ -210,6 +233,13 @@ export default {
 		} catch (e) {
 			return null;
 		}
+	},
+	/**
+	 * Mode the user chose for files with this file's extension
+	 * @param {string} filename
+	 */
+	getAssociatedMode(filename) {
+		return this.parseJSON(localStorage.modeassoc)?.[path.extname(filename)];
 	},
 	/**
 	 * Checks whether given type is directory or not
@@ -242,26 +272,27 @@ export default {
 			}
 		}
 
-		/**@type {string[]} */
 		const storageList = this.parseJSON(localStorage.storageList);
-		if (!Array.isArray(storageList)) return url;
-		const storageListLen = storageList.length;
+		const storages = [
+			...(Array.isArray(storageList) ? storageList : []),
+			...getBuiltinStorages(),
+		];
+		let match = null;
 
-		for (let i = 0; i < storageListLen; ++i) {
-			const uuid = storageList[i];
-			let storageUrl = Url.parse(uuid.uri || uuid.url || "").url;
+		for (const storage of storages) {
+			let storageUrl = Url.parse(storage.uri || storage.url || "").url;
 			if (!storageUrl) continue;
 			if (storageUrl.endsWith("/")) {
 				storageUrl = storageUrl.slice(0, -1);
 			}
-			const regex = new RegExp("^" + escapeStringRegexp(storageUrl));
-			if (regex.test(url)) {
-				url = url.replace(regex, uuid.name);
-				break;
+			if (!url.startsWith(storageUrl)) continue;
+			// Prefer the deepest root so a storage added inside a built-in one keeps its own name.
+			if (!match || storageUrl.length > match.url.length) {
+				match = { name: storage.name, url: storageUrl };
 			}
 		}
 
-		return url;
+		return match ? match.name + url.slice(match.url.length) : url;
 	},
 	/**
 	 * Updates uri of all active which matches the oldUrl as location
@@ -535,6 +566,33 @@ export default {
 			stat?.modifiedDate ?? stat?.lastModified ?? stat?.mtime,
 		);
 	},
+	/**
+	 * Whether an operation failed because memory ran out.
+	 * @param {Error|string} error
+	 * @returns {boolean}
+	 */
+	isMemoryError(error) {
+		return MEMORY_ERROR.test(this.errorMessage(error));
+	},
+	/**
+	 * Whether opening a file as text can use up the device's memory.
+	 * Files of unknown size count as small.
+	 * @param {{length?: number, size?: number}} [stat]
+	 */
+	isLargeFile(stat) {
+		return Number(stat?.length ?? stat?.size) > SMALL_FILE_SIZE;
+	},
+	/**
+	 * Whether the device has the memory to open a file as text.
+	 * @param {{length?: number, size?: number}} [stat]
+	 */
+	hasMemoryToOpen(stat) {
+		if (!this.isLargeFile(stat)) return true;
+		const size = Number(stat.length ?? stat.size);
+		return (
+			window.Android?.hasDeviceMemoryFor?.(size * OPEN_MEMORY_FACTOR) ?? true
+		);
+	},
 	isBinary(file) {
 		return isBinaryFile(file);
 	},
@@ -548,6 +606,25 @@ export default {
 	},
 
 	shouldAllowExternalPurchase() {
-		return !this.isIapAvailable() && !isPlayStoreInstall();
+		return (
+			globalThis.Bridge?.platformId !== "ios" &&
+			!this.isIapAvailable() &&
+			!isPlayStoreInstall()
+		);
 	},
 };
+
+/**
+ * App-managed roots that the file browser lists but never saves to `localStorage.storageList`.
+ */
+function getBuiltinStorages() {
+	const { dataDirectory, documentsDirectory } = globalThis.Bridge?.file ?? {};
+	const storages = [];
+	if (dataDirectory) {
+		storages.push({ name: "Terminal Public", url: `${dataDirectory}public` });
+	}
+	if (documentsDirectory) {
+		storages.push({ name: "Acode", url: documentsDirectory });
+	}
+	return storages;
+}

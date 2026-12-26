@@ -1,16 +1,16 @@
 import fsOperation from "fileSystem";
 import { resetKeyBindings } from "cm/commandRegistry";
-import quickTools from "components/quickTools";
 import settingsPage from "components/settingsPage";
 import loader from "dialogs/loader";
 import select from "dialogs/select";
-import actions from "handlers/quickTools";
 import actionStack from "lib/actionStack";
 import config from "lib/config";
 import fileIcons from "lib/fileIcons";
 import fonts from "lib/fonts";
 import lang from "lib/lang";
 import openFile from "lib/openFile";
+import platform from "lib/platform";
+import settingEffects from "lib/settingEffects";
 import appSettings from "lib/settings";
 import FontManager from "pages/fontManager";
 import QuickToolsSettings from "pages/quickTools";
@@ -19,10 +19,15 @@ import helpers from "utils/helpers";
 import { isPlayStoreInstall } from "utils/installSource";
 import Url from "utils/Url";
 
+const CURSOR_CONTROLLER_SETTINGS = [
+	"cursorController",
+	"cursorControllerHaptics",
+];
+
 export default function otherSettings() {
 	const values = appSettings.value;
 	const title = strings["app settings"].capitalize();
-	const installedFromPlayStore = isPlayStoreInstall();
+	const canCheckForUpdates = platform.apkUpdates && !isPlayStoreInstall();
 	const appFontText = strings["app font"] || "App font";
 	const appFontInfo =
 		strings["settings-info-app-font-family"] ||
@@ -203,6 +208,20 @@ export default function otherSettings() {
 			category: categories.quickTools,
 		},
 		{
+			key: "cursorController",
+			text: strings["cursor controller"],
+			checkbox: values.cursorController,
+			info: strings["settings-info-app-cursor-controller"],
+			category: categories.quickTools,
+		},
+		{
+			key: "cursorControllerHaptics",
+			text: strings["cursor controller haptics"],
+			checkbox: values.cursorControllerHaptics,
+			info: strings["settings-info-app-cursor-controller-haptics"],
+			category: categories.quickTools,
+		},
+		{
 			key: "quickToolsSettings",
 			text: strings["shortcut buttons"],
 			info: strings["settings-info-app-quick-tools-settings"],
@@ -334,7 +353,7 @@ export default function otherSettings() {
 			info: strings["settings-info-app-check-files"],
 			category: categories.advanced,
 		},
-		...(!installedFromPlayStore
+		...(canCheckForUpdates
 			? [
 					{
 						key: "checkForAppUpdates",
@@ -379,13 +398,39 @@ export default function otherSettings() {
 		},
 	];
 
-	return settingsPage(title, items, callback, undefined, {
-		preserveOrder: true,
-		pageClassName: "detail-settings-page",
-		listClassName: "detail-settings-list",
-		infoAsDescription: true,
-		valueInTail: true,
-	});
+	for (const item of items) {
+		if (CURSOR_CONTROLLER_SETTINGS.includes(item.key)) {
+			item.disabled = !isCursorControllerSettingEnabled(item.key);
+		}
+	}
+
+	const page = settingsPage(
+		title,
+		items.filter((item) => platform.appExit || item.key !== "confirmOnExit"),
+		callback,
+		undefined,
+		{
+			preserveOrder: true,
+			pageClassName: "detail-settings-page",
+			listClassName: "detail-settings-list",
+			infoAsDescription: true,
+			valueInTail: true,
+		},
+	);
+
+	return page;
+
+	function isCursorControllerSettingEnabled(key) {
+		const { quickTools, cursorController } = appSettings.value;
+		if (!Number(quickTools)) return false;
+		return key !== "cursorControllerHaptics" || !!cursorController;
+	}
+
+	function updateCursorControllerSettings() {
+		for (const key of CURSOR_CONTROLLER_SETTINGS) {
+			page.setItemDisabled(key, !isCursorControllerSettingEnabled(key));
+		}
+	}
 
 	async function callback(key, value) {
 		switch (key) {
@@ -413,41 +458,18 @@ export default function otherSettings() {
 				FontManager();
 				return;
 
-			case "appFont":
-				await fonts.setAppFont(value);
-				break;
-
-			case "console": {
-				if (value !== "eruda") {
-					break;
-				}
-
-				const fs = fsOperation(Url.join(DATA_STORAGE, "eruda.js"));
-				if (await fs.exists()) {
-					break;
-				}
-
-				loader.create(
-					strings["downloading file"].replace("{file}", "eruda.js"),
-					strings["downloading..."],
-				);
+			case "console":
 				try {
-					const erudaScript = await fsOperation(config.ERUDA_CDN).readFile(
-						"utf-8",
-					);
-					await fsOperation(DATA_STORAGE).createFile("eruda.js", erudaScript);
-					loader.destroy();
+					await settingEffects.console(value);
 				} catch (error) {
 					helpers.error(error);
 				}
 				break;
-			}
 
 			case "developerMode": {
 				if (value) {
-					const devTools = (await import("lib/devTools")).default;
 					try {
-						await devTools.init(true);
+						await settingEffects.developerMode(true);
 						toast(
 							strings["developer mode enabled"] ||
 								"Developer mode enabled. Use command palette to toggle inspector.",
@@ -457,8 +479,7 @@ export default function otherSettings() {
 						value = false;
 					}
 				} else {
-					const devTools = (await import("lib/devTools")).default;
-					devTools.destroy();
+					await settingEffects.developerMode(false);
 					toast(
 						strings["developer mode disabled"] || "Developer mode disabled",
 					);
@@ -486,41 +507,8 @@ export default function otherSettings() {
 					helpers.error(error);
 					loader.destroy();
 				}
+				break;
 			}
-
-			case "rememberFiles":
-				if (!value) {
-					delete localStorage.files;
-				}
-				break;
-
-			case "rememberFolders":
-				if (!value) {
-					delete localStorage.folders;
-				}
-				break;
-
-			case "floatingButton":
-				if (value && !editorManager.activeFile?.hideQuickTools) {
-					clearTimeout(quickTools.$toggler._hideTimeout);
-					quickTools.$toggler._hideTimeout = null;
-					quickTools.$toggler.classList.remove("hide");
-					if (!quickTools.$toggler.isConnected) {
-						root.appendOuter(quickTools.$toggler);
-					}
-				} else {
-					clearTimeout(quickTools.$toggler._hideTimeout);
-					quickTools.$toggler.classList.add("hide");
-					quickTools.$toggler._hideTimeout = setTimeout(() => {
-						quickTools.$toggler.remove();
-						quickTools.$toggler._hideTimeout = null;
-					}, 300);
-				}
-				break;
-
-			case "keyboardMode":
-				system.setInputType(value);
-				break;
 
 			case "uiZoom":
 				value = Number(value);
@@ -528,14 +516,9 @@ export default function otherSettings() {
 				value = Math.min(160, Math.max(70, value));
 				break;
 
-			case "fullscreen":
-				if (value) acode.exec("enable-fullscreen");
-				else acode.exec("disable-fullscreen");
-				break;
-
 			case "quickTools":
 				value = Number(value) || 0;
-				actions("set-height", { height: value, save: false });
+				settingEffects.quickTools(value);
 				break;
 
 			case "excludeFolders":
@@ -546,11 +529,16 @@ export default function otherSettings() {
 				break;
 
 			default:
+				await settingEffects[key]?.(value);
 				break;
 		}
 
 		await appSettings.update({
 			[key]: value,
 		});
+		// The cursor knob sits on the Quick Tools rows, so it has nothing to show without them.
+		if (key === "quickTools" || key === "cursorController") {
+			updateCursorControllerSettings();
+		}
 	}
 }

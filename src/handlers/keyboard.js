@@ -1,3 +1,4 @@
+import platform from "lib/platform";
 import { setBannerKeyboardVisible } from "lib/startAd";
 import {
 	getSystemConfiguration,
@@ -65,7 +66,7 @@ export default function keyboardHandler(e) {
 	if (!ctrlKey && !shiftKey && !altKey && !metaKey) return;
 	if (["Control", "Alt", "Meta", "Shift"].includes(key)) return;
 
-	const target = editorManager?.editor?.contentDOM;
+	const target = window.editorManager?.editor?.contentDOM;
 	if (!target) return;
 
 	// Physical keyboard events already reaching CodeMirror should not be
@@ -109,7 +110,8 @@ document.addEventListener("deviceready", () => {
 	windowResize.on("resizeStart", async () => {
 		const { keyboardHeight, hardKeyboardHidden } =
 			await getSystemConfiguration();
-		const externalKeyboard = hardKeyboardHidden === HARDKEYBOARDHIDDEN_NO;
+		const externalKeyboard =
+			!platform.isIOS && hardKeyboardHidden === HARDKEYBOARDHIDDEN_NO;
 
 		if (currentWindowHeight > window.innerHeight) {
 			// height decreasing
@@ -137,15 +139,23 @@ document.addEventListener("deviceready", () => {
 			windowHeight = currentWindowHeight;
 		}
 
-		const { hardKeyboardHidden } = await getSystemConfiguration();
-		const externalKeyboard = hardKeyboardHidden === HARDKEYBOARDHIDDEN_NO;
+		const { hardKeyboardHidden, keyboardHeight } =
+			await getSystemConfiguration();
+		const externalKeyboard =
+			!platform.isIOS && hardKeyboardHidden === HARDKEYBOARDHIDDEN_NO;
+		if (platform.isIOS && keyboardHeight > MIN_KEYBOARD_HEIGHT) {
+			softKeyboardHeight = keyboardHeight;
+		}
 
 		if (externalKeyboard || !softKeyboardHeight) return;
 
-		const keyboardHiddenYes = windowHeight <= window.innerHeight;
+		const keyboardHiddenYes = platform.isIOS
+			? keyboardHeight <= MIN_KEYBOARD_HEIGHT
+			: windowHeight <= window.innerHeight;
 
 		if (keyboardHiddenYes) {
 			emit("keyboardHide");
+			if (platform.isIOS) softKeyboardHeight = 0;
 		} else {
 			emit("keyboardShow");
 		}
