@@ -947,6 +947,7 @@ declare type LangStrings = {
 	"settings-info-app-cursor-controller-haptics": string;
 	"show welcome on startup": string;
 	"settings applied": string;
+	"replace all confirm": string;
 };
 
 declare var strings: LangStrings;
