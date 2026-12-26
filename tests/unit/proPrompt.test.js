@@ -4,15 +4,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 11, 25);
 const config = { HAS_PRO: false };
-const ad = { isLoaded: vi.fn(async () => true), show: vi.fn() };
+const ad = { isReady: vi.fn(async () => true), show: vi.fn() };
 const canShowAds = vi.fn(() => true);
 const ProPage = vi.fn(async () => false);
 const recordView = vi.fn();
 vi.mock("lib/config", () => ({ default: config }));
 vi.mock("lib/adRewards", () => ({ default: { canShowAds } }));
 vi.mock("lib/startAd", () => ({
-	interstitialAd: ad,
+	isInterstitialReady: ad.isReady,
 	requestBannerForPage: vi.fn(),
+	showInterstitial: async () => {
+		if (!(await ad.isReady())) return false;
+		return ad.show() !== false;
+	},
 }));
 vi.mock("lib/proEvents", () => ({ default: { recordView } }));
 vi.mock("lib/fileIcons", () => ({ default: {} }));
@@ -30,7 +34,7 @@ beforeEach(() => {
 	localStorage.clear();
 	config.HAS_PRO = false;
 	canShowAds.mockReturnValue(true);
-	ad.isLoaded.mockResolvedValue(true);
+	ad.isReady.mockResolvedValue(true);
 });
 
 describe("shouldPrompt", () => {
@@ -87,13 +91,19 @@ describe("a full-screen ad break", () => {
 	it.each([
 		["the user has Pro", () => (config.HAS_PRO = true)],
 		["an ad-free pass is active", () => canShowAds.mockReturnValue(false)],
-		["no ad was ready", () => ad.isLoaded.mockResolvedValue(false)],
+		["no ad was ready", () => ad.isReady.mockResolvedValue(false)],
 	])("shows nothing when %s", async (reason, arrange) => {
 		makeDue();
 		arrange();
 		expect(await helpers.showInterstitialIfReady()).toBe(false);
 		expect(ProPage).not.toHaveBeenCalled();
 		expect(ad.show).not.toHaveBeenCalled();
+	});
+
+	it("does not count an ad that failed to show", async () => {
+		ad.show.mockReturnValueOnce(false);
+		expect(await helpers.showInterstitialIfReady()).toBe(false);
+		expect(localStorage.getItem("proPrompt")).toBeNull();
 	});
 
 	it("falls back to ads when the stored state is corrupt", async () => {

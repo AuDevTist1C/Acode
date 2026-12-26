@@ -956,6 +956,9 @@ declare type LangStrings = {
 	"pro benefit themes": string;
 	"pro benefit icon": string;
 	"pro benefit open source": string;
+	"prompt discover views consent message": string;
+	"count discover views": string;
+	"settings-info-app-count-discover-views": string;
 };
 
 declare var strings: LangStrings;

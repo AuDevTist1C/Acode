@@ -7,6 +7,7 @@ import config from "lib/config";
 import openFile from "lib/openFile";
 import platform from "lib/platform";
 import { bindPrivacyChoices } from "lib/privacyChoicesController.mjs";
+import trackPromotionImpressions from "lib/promotionImpressions";
 import restoreProPurchase from "lib/restoreProPurchase";
 import appSettings from "lib/settings";
 import settings from "lib/settings";
@@ -206,6 +207,7 @@ export default function mainSettings() {
 		});
 	}
 
+	const promotionIds = new Map();
 	// Add promotion items from cached data
 	const cachedPromotions = helpers.parseJSON(
 		localStorage.getItem("cached_promotions"),
@@ -214,8 +216,10 @@ export default function mainSettings() {
 		categories.promotions = strings["settings-category-discover-apps"];
 		cachedPromotions.forEach((promo) => {
 			if (!promo.url || !promo.label || !/^https?:\/\//.test(promo.url)) return;
+			const key = `promo-${encodeURIComponent(promo.url)}`;
+			if (typeof promo.id === "string") promotionIds.set(key, promo.id);
 			items.push({
-				key: `promo-${encodeURIComponent(promo.url)}`,
+				key,
 				text: promo.label,
 				image: typeof promo.icon === "string" ? promo.icon : null,
 				info: typeof promo.link_text === "string" ? promo.link_text : "",
@@ -336,6 +340,15 @@ export default function mainSettings() {
 		});
 	}
 	page.show();
+	if (promotionIds.size) {
+		const $items = page.getListElement().querySelectorAll("[data-key]");
+		const promotionItems = new Map(
+			[...$items]
+				.filter(({ dataset }) => promotionIds.has(dataset.key))
+				.map(($item) => [$item, promotionIds.get($item.dataset.key)]),
+		);
+		page.onClose(trackPromotionImpressions(promotionItems));
+	}
 
 	const lazyPages = {
 		"app-settings": otherSettings,

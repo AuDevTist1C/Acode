@@ -5,7 +5,11 @@ import adRewards from "lib/adRewards";
 import config from "lib/config";
 import fileIcons from "lib/fileIcons";
 import proPrompt from "lib/proPrompt";
-import { interstitialAd, requestBannerForPage } from "lib/startAd";
+import {
+	isInterstitialReady,
+	requestBannerForPage,
+	showInterstitial,
+} from "lib/startAd";
 import openProPage from "pages/pro";
 import { isBinaryFile } from "./binaryExtensions";
 import { isPlayStoreInstall } from "./installSource";
@@ -327,20 +331,13 @@ export default {
 	/** Shows a full-screen ad or, once in a while, the Pro page in its place. */
 	async showInterstitialIfReady() {
 		if (!this.canShowAds()) return false;
-		if (
-			typeof interstitialAd?.isLoaded === "function" &&
-			typeof interstitialAd?.show === "function" &&
-			(await interstitialAd?.isLoaded())
-		) {
-			if (proPrompt.isDue()) {
-				openProPage({ source: "ad" }).catch(console.error);
-				return true;
-			}
-			interstitialAd.show();
-			proPrompt.recordAd();
+		if (proPrompt.isDue() && (await isInterstitialReady())) {
+			openProPage({ source: "ad" }).catch(console.error);
 			return true;
 		}
-		return false;
+		const shown = await showInterstitial();
+		if (shown) proPrompt.recordAd();
+		return shown;
 	},
 	/**
 	 * Displays ad on the current page
