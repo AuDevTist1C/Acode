@@ -301,6 +301,7 @@ export default function lspSettings() {
 			try {
 				const idInput = await prompt(strings["lsp-server-id"], "", "text", {
 					required: true,
+					placeholder: "my-python-server",
 				});
 				if (idInput === null) return;
 
@@ -321,7 +322,7 @@ export default function lspSettings() {
 					strings["lsp-language-ids"],
 					"",
 					"text",
-					{ required: true },
+					{ required: true, placeholder: "python" },
 				);
 				if (languageInput === null) return;
 				const languages = normalizeLanguages(languageInput);
@@ -366,7 +367,7 @@ export default function lspSettings() {
 						strings["lsp-binary-command"],
 						"",
 						"text",
-						{ required: true },
+						{ required: true, placeholder: "pylsp" },
 					);
 					if (binaryCommand === null) return;
 					if (!String(binaryCommand).trim()) {
