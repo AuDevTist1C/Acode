@@ -31,6 +31,6 @@ jobs:
             exit 0
           fi
 
-          git reset --hard ff598b5ea53fe5212b097b062175cdd67db2be76
+          git reset --hard 20dd00f44062c76357f56ef04e5c767a54c5d9b2
           git merge origin/main --no-edit
           git push -f
